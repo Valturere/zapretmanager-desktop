@@ -262,7 +262,7 @@ public partial class DiagnosticsWindow : Window
         SummaryTextBlock.Text = $"Диагностика выполняется. Уже проверено: {update.CompletedChecks} из {update.TotalChecks}.";
     }
 
-    private int GetExpectedCheckCount() => _installation is not null ? 14 : 13;
+    private int GetExpectedCheckCount() => _installation is not null ? 16 : 13;
 
     private void UpdateProgressBar()
     {

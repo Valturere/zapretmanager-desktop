@@ -14,7 +14,7 @@ using ZapretManager.Services;
 
 namespace ZapretManager.ViewModels;
 
-public sealed class MainViewModel : ObservableObject
+public sealed partial class MainViewModel : ObservableObject
 {
     private const string AuthorGitHubProfileUrl = "https://github.com/Valturere";
     private const string AuthorGitHubRepositoryUrl = "https://github.com/Valturere/zapretmanager-desktop";
@@ -93,7 +93,10 @@ public sealed class MainViewModel : ObservableObject
     private bool _isInlineNotificationError;
     private bool _dnsUseDohEnabled;
     private bool _tgWsProxyCfProxyEnabled = true;
-    private bool _tgWsProxyCfProxyPriorityEnabled = true;
+    private bool _tgWsProxyWorkerEnabled;
+    private bool _tgWsProxyForceTestDc;
+    private string _tgWsProxyWorkerDomains = string.Empty;
+    private string? _tgWsProxyEditorDirectory;
     private bool _tgWsProxyCustomDomainEnabled;
     private bool _tgWsProxyVerboseLoggingEnabled;
     private bool _tgWsProxyAutoStartEnabled;
@@ -301,6 +304,7 @@ public sealed class MainViewModel : ObservableObject
 
         RefreshSelectedTargetsDisplay();
         SyncEmbeddedNetworkSettings();
+        InitializeActiveFakes();
         LoadTgWsProxyEditor();
     }
 
@@ -1400,10 +1404,20 @@ public sealed class MainViewModel : ObservableObject
         set => SetProperty(ref _tgWsProxyCfProxyEnabled, value);
     }
 
-    public bool TgWsProxyCfProxyPriorityEnabled
+    public bool TgWsProxyWorkerEnabled
     {
-        get => _tgWsProxyCfProxyPriorityEnabled;
-        set => SetProperty(ref _tgWsProxyCfProxyPriorityEnabled, value);
+        get => _tgWsProxyWorkerEnabled;
+        set => SetProperty(ref _tgWsProxyWorkerEnabled, value);
+    }
+    public bool TgWsProxyForceTestDc
+    {
+        get => _tgWsProxyForceTestDc;
+        set => SetProperty(ref _tgWsProxyForceTestDc, value);
+    }
+    public string TgWsProxyWorkerDomains
+    {
+        get => _tgWsProxyWorkerDomains;
+        set => SetProperty(ref _tgWsProxyWorkerDomains, value);
     }
 
     public bool TgWsProxyCustomDomainEnabled
@@ -2031,28 +2045,24 @@ public sealed class MainViewModel : ObservableObject
 
     private void LoadTgWsProxyEditor()
     {
-        var config = _tgWsProxyService.LoadConfig();
         var resolvedPath = _tgWsProxyService.ResolveExecutablePath(_settings.LastTgWsProxyExecutablePath);
         PersistResolvedTgWsProxyExecutablePath(resolvedPath);
+        var config = _tgWsProxyService.LoadConfig();
+        _tgWsProxyEditorDirectory = _tgWsProxyService.ConfigDirectoryPath;
         TgWsProxyHost = config.Host;
         TgWsProxyPort = config.Port.ToString();
         TgWsProxySecret = config.Secret;
         TgWsProxyDcMappings = string.Join(Environment.NewLine, config.DcIpRules);
         TgWsProxyCfProxyEnabled = config.EnableCfProxy;
-        TgWsProxyCfProxyPriorityEnabled = config.PreferCfProxy;
-        TgWsProxyCustomDomainEnabled = !string.IsNullOrWhiteSpace(config.UserCfProxyDomain);
-        TgWsProxyCfProxyDomain = config.UserCfProxyDomain;
+        TgWsProxyCustomDomainEnabled = config.UserCfProxyDomainEnabled;
+        TgWsProxyCfProxyDomain = string.Join(", ", config.UserCfProxyDomains);
+        TgWsProxyWorkerEnabled = config.WorkerEnabled;
+        TgWsProxyWorkerDomains = string.Join(", ", config.WorkerDomains);
+        TgWsProxyForceTestDc = config.ForceTestDc;
         TgWsProxyVerboseLoggingEnabled = config.VerboseLogging;
-        try
-        {
-            _tgWsProxyService.SaveConfig(config);
-        }
-        catch
-        {
-        }
         _tgWsProxyAutoCheckUpdatesEnabled = _settings.TgWsProxyAutoCheckUpdatesEnabled;
         OnPropertyChanged(nameof(TgWsProxyAutoCheckUpdatesEnabled));
-        SynchronizeTgWsProxyAutoStartPreference(config.AutoStart, allowRegistryUpdate: true);
+        SynchronizeTgWsProxyAutoStartPreference(config.AutoStart, allowRegistryUpdate: false);
         TgWsProxyBufferKilobytes = config.BufferKilobytes.ToString();
         TgWsProxyPoolSize = config.PoolSize.ToString();
         TgWsProxyLogMaxMegabytes = config.LogMaxMegabytes.ToString();
@@ -2101,9 +2111,9 @@ public sealed class MainViewModel : ObservableObject
             }
             else
             {
-                var sourceSuffix = _tgWsProxyService.IsManagedExecutable(resolvedPath)
-                    ? "копия ZapretManager"
-                    : "найден существующий exe";
+                var sourceSuffix = Directory.Exists(Path.Combine(Path.GetDirectoryName(resolvedPath!)!, "TgWsProxy_data"))
+                    ? "Portable"
+                    : _tgWsProxyService.IsManagedExecutable(resolvedPath) ? "ZapretManager" : "внешняя установка";
                 TgWsProxyStatus = IsTgWsProxyRunning
                     ? $"TG WS Proxy: запущен ({sourceSuffix})"
                     : $"TG WS Proxy: готов к запуску ({sourceSuffix})";
@@ -2185,6 +2195,13 @@ public sealed class MainViewModel : ObservableObject
         config = new TgWsProxyConfig();
         errorMessage = string.Empty;
 
+        if (_tgWsProxyEditorDirectory is not null && !string.Equals(_tgWsProxyEditorDirectory,
+            _tgWsProxyService.ConfigDirectoryPath, StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = "Изменилась установка TG WS Proxy или её portable-папка. Загрузите настройки заново кнопкой сброса перед сохранением.";
+            return false;
+        }
+
         var host = string.IsNullOrWhiteSpace(TgWsProxyHost)
             ? "127.0.0.1"
             : TgWsProxyHost.Trim();
@@ -2241,8 +2258,11 @@ public sealed class MainViewModel : ObservableObject
             Secret = secret,
             DcIpRules = dcRules,
             EnableCfProxy = TgWsProxyCfProxyEnabled,
-            PreferCfProxy = TgWsProxyCfProxyPriorityEnabled,
-            UserCfProxyDomain = TgWsProxyCustomDomainEnabled ? (TgWsProxyCfProxyDomain ?? string.Empty).Trim() : string.Empty,
+            UserCfProxyDomainEnabled = TgWsProxyCustomDomainEnabled,
+            UserCfProxyDomains = TgWsProxyService.ParseDomains(TgWsProxyCfProxyDomain),
+            WorkerEnabled = TgWsProxyWorkerEnabled,
+            WorkerDomains = TgWsProxyService.ParseDomains(TgWsProxyWorkerDomains),
+            ForceTestDc = TgWsProxyForceTestDc,
             VerboseLogging = TgWsProxyVerboseLoggingEnabled,
             CheckUpdatesOnStart = false,
             AutoStart = TgWsProxyAutoStartEnabled,
@@ -2785,7 +2805,7 @@ public sealed class MainViewModel : ObservableObject
         }
 
         var customDomain = TgWsProxyCustomDomainEnabled
-            ? NormalizeCfProxyTestDomainInput(TgWsProxyCfProxyDomain)
+            ? NormalizeCfProxyTestDomainInput(TgWsProxyService.ParseDomains(TgWsProxyCfProxyDomain).FirstOrDefault() ?? string.Empty)
             : null;
         _isTgWsProxyCfProxyTestRunning = true;
         RaiseCommandStates();
@@ -2872,6 +2892,7 @@ public sealed class MainViewModel : ObservableObject
             : Path.GetFullPath(resolvedPath);
 
         _resolvedTgWsProxyExecutablePath = normalizedPath;
+        _tgWsProxyService.SelectedExecutablePath = normalizedPath;
         if (string.Equals(_settings.LastTgWsProxyExecutablePath, normalizedPath, StringComparison.OrdinalIgnoreCase))
         {
             return;
@@ -2938,6 +2959,7 @@ public sealed class MainViewModel : ObservableObject
 
     private void SyncEmbeddedNetworkSettings()
     {
+        RefreshActiveFakes();
         _isSyncingEmbeddedNetworkSettings = true;
         try
         {
@@ -6423,7 +6445,7 @@ public sealed class MainViewModel : ObservableObject
         }
 
         var shouldRunAutomaticMode = DialogService.ConfirmCustom(
-            $"Новая версия установлена в:{Environment.NewLine}{updateResult.ActiveRootPath}{Environment.NewLine}{Environment.NewLine}{previousVersionNote}{Environment.NewLine}{Environment.NewLine}Ваши списки и targets.txt перенесены в новую сборку.{Environment.NewLine}{Environment.NewLine}Запустить автоматический режим сейчас?",
+            $"Новая версия установлена в:{Environment.NewLine}{updateResult.ActiveRootPath}{Environment.NewLine}{Environment.NewLine}{previousVersionNote}{Environment.NewLine}{Environment.NewLine}Пользовательские списки, изменённые targets и активные фейки сохранены.{Environment.NewLine}{Environment.NewLine}Запустить автоматический режим сейчас?",
             "Zapret Manager",
             primaryButtonText: "Авто режим",
             secondaryButtonText: "Позже");
@@ -6957,6 +6979,8 @@ public sealed class MainViewModel : ObservableObject
 
     private void RaiseCommandStates()
     {
+        ApplyActiveFakesCommand?.NotifyCanExecuteChanged();
+        RestoreActiveFakesCommand?.NotifyCanExecuteChanged();
         BrowseCommand.NotifyCanExecuteChanged();
         DownloadZapretCommand.NotifyCanExecuteChanged();
         DeleteZapretCommand.NotifyCanExecuteChanged();

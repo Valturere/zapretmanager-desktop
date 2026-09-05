@@ -44,7 +44,7 @@ public sealed class DiagnosticsService
         CancellationToken cancellationToken = default)
     {
         var items = new List<DiagnosticsCheckItem>();
-        var totalChecks = installation is not null ? 14 : 13;
+        var totalChecks = installation is not null ? 16 : 13;
 
         void ReportStatus(string text)
         {
@@ -94,6 +94,25 @@ public sealed class DiagnosticsService
         if (installation is not null)
         {
             await RunCheckAsync("Проверяем драйвер WinDivert...", () => CheckWinDivertDriverFile(installation));
+            await RunCheckAsync("Проверяем кириллицу в пути...", () => new DiagnosticsCheckItem
+            {
+                Title = "Кириллица в пути zapret",
+                Severity = InstallationPathDiagnostics.ContainsCyrillic(installation.RootPath) ? DiagnosticsSeverity.Warning : DiagnosticsSeverity.Success,
+                Message = InstallationPathDiagnostics.ContainsCyrillic(installation.RootPath)
+                    ? @"Путь установки содержит кириллические символы. Если обход работает нестабильно, попробуйте путь вроде C:\zapret."
+                    : "Кириллических символов в пути нет."
+            });
+            await RunCheckAsync("Проверяем папку OneDrive...", () =>
+            {
+                var inside = InstallationPathDiagnostics.IsInsideOneDrive(installation.RootPath, InstallationPathDiagnostics.GetOneDriveRoots());
+                return new DiagnosticsCheckItem
+                {
+                    Title = "OneDrive",
+                    Severity = inside ? DiagnosticsSeverity.Warning : DiagnosticsSeverity.Success,
+                    Message = inside ? "Zapret находится в папке OneDrive. Синхронизация может блокировать файлы; перенесите установку за её пределы."
+                        : "Zapret находится вне папок OneDrive."
+                };
+            });
         }
 
         await RunCheckAsync("Проверяем VPN...", CheckVpnServices);

@@ -57,10 +57,19 @@ public sealed class TgWsProxyService
 
     public string ManagedExecutablePath => Path.Combine(ManagedComponentDirectoryPath, "TgWsProxy.exe");
 
-    public string ConfigDirectoryPath =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TgWsProxy");
+    public string? SelectedExecutablePath { get; set; }
+
+    public static string ResolveDataDirectory(string? executablePath)
+    {
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            var portable = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(executablePath))!, "TgWsProxy_data");
+            if (Directory.Exists(portable)) return portable;
+        }
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TgWsProxy");
+    }
+
+    public string ConfigDirectoryPath => ResolveDataDirectory(SelectedExecutablePath);
 
     public string ConfigPath => Path.Combine(ConfigDirectoryPath, "config.json");
 
@@ -70,10 +79,11 @@ public sealed class TgWsProxyService
 
     public string ReleasePageUrl => AllReleasesPageUrl;
 
-    public string CfProxyGuideUrl => "https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/CfProxy.md";
+    public string CfProxyGuideUrl => "https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfProxy.md";
 
     public TgWsProxyConfig LoadConfig()
     {
+        MigrateEmptyPortableDirectory();
         var config = CreateDefaultConfig();
         if (!File.Exists(ConfigPath))
         {
@@ -93,8 +103,11 @@ public sealed class TgWsProxyService
             config.Secret = NormalizeSecret(ReadString(root, "secret", config.Secret));
             config.DcIpRules = ReadStringList(root, "dc_ip", config.DcIpRules);
             config.EnableCfProxy = ReadBool(root, "cfproxy", config.EnableCfProxy);
-            config.PreferCfProxy = ReadBool(root, "cfproxy_priority", config.PreferCfProxy);
-            config.UserCfProxyDomain = ReadString(root, "cfproxy_user_domain", config.UserCfProxyDomain);
+            config.UserCfProxyDomains = ReadStringList(root, "cfproxy_user_domain", []);
+            config.UserCfProxyDomainEnabled = ReadBool(root, "cfproxy_user_domain_enabled", config.UserCfProxyDomains.Count > 0);
+            config.WorkerDomains = ReadStringList(root, "cfproxy_worker_domain", []);
+            config.WorkerEnabled = ReadBool(root, "cfproxy_worker_enabled", config.WorkerDomains.Count > 0);
+            config.ForceTestDc = ReadBool(root, "force_test_dc", false);
             config.VerboseLogging = ReadBool(root, "verbose", config.VerboseLogging);
             config.AutoStart = ReadBool(root, "autostart", config.AutoStart);
             config.LogMaxMegabytes = ReadInt(root, "log_max_mb", config.LogMaxMegabytes);
@@ -116,26 +129,31 @@ public sealed class TgWsProxyService
 
     public void SaveConfig(TgWsProxyConfig config)
     {
+        MigrateEmptyPortableDirectory();
         Directory.CreateDirectory(ConfigDirectoryPath);
 
-        var payload = new JsonObject
-        {
-            ["port"] = config.Port,
-            ["host"] = config.Host,
-            ["secret"] = NormalizeSecret(config.Secret),
-            ["dc_ip"] = new JsonArray(config.DcIpRules.Select(static item => JsonValue.Create(item)).ToArray()),
-            ["verbose"] = config.VerboseLogging,
-            ["check_updates"] = false,
-            ["log_max_mb"] = config.LogMaxMegabytes,
-            ["buf_kb"] = config.BufferKilobytes,
-            ["pool_size"] = config.PoolSize,
-            ["cfproxy"] = config.EnableCfProxy,
-            ["cfproxy_priority"] = config.PreferCfProxy,
-            ["cfproxy_user_domain"] = config.UserCfProxyDomain,
-            ["autostart"] = config.AutoStart
-        };
-
-        File.WriteAllText(ConfigPath, payload.ToJsonString(JsonOptions));
+        // Merge into the current document: upstream owns all other keys.
+        // Invalid JSON must never be silently replaced with defaults.
+        var payload = File.Exists(ConfigPath)
+            ? JsonNode.Parse(File.ReadAllText(ConfigPath)) as JsonObject
+                ?? throw new InvalidDataException("Конфиг TG WS Proxy должен содержать JSON-объект. Исходный файл сохранён.")
+            : new JsonObject();
+        payload["port"] = config.Port;
+        payload["host"] = config.Host;
+        payload["secret"] = NormalizeSecret(config.Secret);
+        payload["dc_ip"] = new JsonArray(config.DcIpRules.Select(static item => JsonValue.Create(item)).ToArray());
+        payload["verbose"] = config.VerboseLogging;
+        payload["log_max_mb"] = config.LogMaxMegabytes;
+        payload["buf_kb"] = config.BufferKilobytes;
+        payload["pool_size"] = config.PoolSize;
+        payload["cfproxy"] = config.EnableCfProxy;
+        payload["cfproxy_user_domain_enabled"] = config.UserCfProxyDomainEnabled;
+        payload["cfproxy_user_domain"] = new JsonArray(config.UserCfProxyDomains.Select(static item => JsonValue.Create(item)).ToArray());
+        payload["cfproxy_worker_enabled"] = config.WorkerEnabled;
+        payload["cfproxy_worker_domain"] = new JsonArray(config.WorkerDomains.Select(static item => JsonValue.Create(item)).ToArray());
+        payload["force_test_dc"] = config.ForceTestDc;
+        payload["autostart"] = config.AutoStart;
+        AtomicFile.Write(ConfigPath, Encoding.UTF8.GetBytes(payload.ToJsonString(JsonOptions)));
         EnsureFirstRunMarkerExists();
     }
 
@@ -152,16 +170,40 @@ public sealed class TgWsProxyService
             return false;
         }
 
-        var expectedCommand = BuildAutoStartCommand(executablePath);
-        return AutoStartValueNames.Any(name =>
-            string.Equals(
-                (key.GetValue(name) as string)?.Trim(),
-                expectedCommand.Trim(),
-                StringComparison.OrdinalIgnoreCase));
+        return AutoStartValueNames.Any(name => IsAutoStartCommand(key.GetValue(name) as string, executablePath));
+    }
+
+    internal static bool IsAutoStartCommand(string? command, string executablePath)
+    {
+        var expected = BuildAutoStartCommand(executablePath);
+        var actual = command?.Trim();
+        return string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(actual, expected + " --portable", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void MigrateEmptyPortableDirectory()
+    {
+        var portable = ConfigDirectoryPath;
+        var standard = ResolveDataDirectory(null);
+        if (!string.Equals(portable, standard, StringComparison.OrdinalIgnoreCase))
+            MigrateEmptyPortableDirectory(portable, standard);
+    }
+
+    internal static void MigrateEmptyPortableDirectory(string portable, string standard)
+    {
+        if (!Directory.Exists(portable) || Directory.EnumerateFileSystemEntries(portable).Any() || !Directory.Exists(standard)) return;
+        // Match upstream: copy existing settings/markers into an empty portable
+        // folder, retaining the original files and excluding logs.
+        foreach (var file in Directory.EnumerateFiles(standard))
+            if (!Path.GetFileName(file).Contains(".log", StringComparison.OrdinalIgnoreCase))
+                File.Copy(file, Path.Combine(portable, Path.GetFileName(file)), overwrite: false);
     }
 
     public void SetAutoStartEnabled(string? executablePath, bool enabled)
     {
+        if (enabled && (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath)))
+            throw new InvalidOperationException("Не удалось включить автозапуск TG WS Proxy: exe не найден.");
+
         using var key = Registry.CurrentUser.CreateSubKey(AutoStartRunKeyPath)
                         ?? throw new InvalidOperationException("Не удалось открыть раздел автозапуска Windows для TG WS Proxy.");
         RemoveAutoStartValues(key);
@@ -171,12 +213,7 @@ public sealed class TgWsProxyService
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
-        {
-            throw new InvalidOperationException("Не удалось включить автозапуск TG WS Proxy: exe не найден.");
-        }
-
-        key.SetValue(PrimaryAutoStartValueName, BuildAutoStartCommand(executablePath), RegistryValueKind.String);
+        key.SetValue(PrimaryAutoStartValueName, BuildAutoStartCommand(executablePath!), RegistryValueKind.String);
     }
 
     public string? ResolveExecutablePath(string? preferredPath = null)
@@ -406,18 +443,29 @@ public sealed class TgWsProxyService
             ?? throw new InvalidOperationException("Не удалось определить папку установки TG WS Proxy.");
         Directory.CreateDirectory(targetDirectory);
 
-        var backupPath = normalizedTargetPath + ".old";
-        if (File.Exists(normalizedTargetPath))
+        var stagingPath = normalizedTargetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            TryDeleteFile(backupPath);
-            File.Move(normalizedTargetPath, backupPath, overwrite: true);
+            await using (var sourceStream = File.OpenRead(downloadedExecutablePath))
+            await using (var targetStream = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await sourceStream.CopyToAsync(targetStream, cancellationToken);
+                await targetStream.FlushAsync(cancellationToken);
+                targetStream.Flush(flushToDisk: true);
+                if (targetStream.Length == 0) throw new InvalidDataException("Скачанный TG WS Proxy пуст.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (File.Exists(normalizedTargetPath))
+                File.Replace(stagingPath, normalizedTargetPath, normalizedTargetPath + ".old");
+            else
+                File.Move(stagingPath, normalizedTargetPath);
+            SelectedExecutablePath = normalizedTargetPath;
+            TryDeleteFile(downloadedExecutablePath);
         }
-
-        await using var sourceStream = new FileStream(downloadedExecutablePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        await using var targetStream = new FileStream(normalizedTargetPath, FileMode.Create, FileAccess.Write, FileShare.None);
-        await sourceStream.CopyToAsync(targetStream, cancellationToken);
-        await targetStream.FlushAsync(cancellationToken);
-        TryDeleteFile(downloadedExecutablePath);
+        finally
+        {
+            TryDeleteFile(stagingPath);
+        }
     }
 
     public void Start(string executablePath)
@@ -427,6 +475,7 @@ public sealed class TgWsProxyService
             throw new InvalidOperationException("TG WS Proxy не найден.");
         }
 
+        SelectedExecutablePath = executablePath;
         EnsureConfigExists();
 
         var normalizedPath = Path.GetFullPath(executablePath);
@@ -502,7 +551,8 @@ public sealed class TgWsProxyService
 
     public void EnsureConfigExists()
     {
-        SaveConfig(LoadConfig());
+        if (!File.Exists(ConfigPath)) SaveConfig(LoadConfig());
+        EnsureFirstRunMarkerExists();
     }
 
     public void EnsureFirstRunMarkerExists()
@@ -1106,7 +1156,7 @@ public sealed class TgWsProxyService
 
     private static string ReadString(JsonObject root, string key, string fallback)
     {
-        return root[key]?.GetValue<string>()?.Trim() ?? fallback;
+        return root[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text.Trim() : fallback;
     }
 
     private static int ReadInt(JsonObject root, string key, int fallback)
@@ -1137,24 +1187,22 @@ public sealed class TgWsProxyService
 
     private static bool ReadBool(JsonObject root, string key, bool fallback)
     {
-        return root[key]?.GetValue<bool?>() ?? fallback;
+        return root[key] is JsonValue value && value.TryGetValue<bool>(out var boolean) ? boolean : fallback;
     }
 
     private static List<string> ReadStringList(JsonObject root, string key, List<string> fallback)
     {
-        if (root[key] is not JsonArray array)
-        {
-            return [.. fallback];
-        }
-
-        var items = array
-            .Select(static item => item?.GetValue<string>()?.Trim())
-            .Where(static item => !string.IsNullOrWhiteSpace(item))
-            .Cast<string>()
-            .ToList();
-
-        return items.Count > 0 ? items : [.. fallback];
+        if (root[key] is JsonValue value && value.TryGetValue<string>(out var text))
+            return ParseDomains(text);
+        if (root[key] is not JsonArray array) return [.. fallback];
+        return array.OfType<JsonValue>()
+            .Select(item => item.TryGetValue<string>(out var text) ? text.Trim() : null)
+            .Where(item => !string.IsNullOrWhiteSpace(item)).Cast<string>().ToList();
     }
+
+    public static List<string> ParseDomains(string? text) => (text ?? string.Empty)
+        .Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     private static ReleaseAsset? SelectWindowsAsset(JsonArray? assets)
     {

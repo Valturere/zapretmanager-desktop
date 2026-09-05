@@ -8,7 +8,8 @@ public sealed class DiscordCacheService
     [
         "discord",
         "discordptb",
-        "discordcanary"
+        "discordcanary",
+        "discorddevelopment"
     ];
 
     private static readonly string[] RelativeCachePaths =
@@ -19,10 +20,12 @@ public sealed class DiscordCacheService
         Path.Combine("Service Worker", "CacheStorage")
     ];
 
-    public int Clear()
+    public int Clear() => Clear(GetCandidateRoots());
+
+    internal int Clear(IEnumerable<string> roots)
     {
         var clearedCount = 0;
-        foreach (var root in GetCandidateRoots())
+        foreach (var root in roots)
         {
             foreach (var discordFolder in DiscordFolders)
             {

@@ -29,7 +29,6 @@ public sealed class UpdateService
         @"lists\ipset-exclude-user.txt",
         @"lists\ipset-all.txt",
         @"lists\ipset-all.txt.backup",
-        @"utils\targets.txt",
         @"utils\game_filter.enabled"
     ];
 
@@ -105,7 +104,8 @@ public sealed class UpdateService
 
         EnsureManagerStorageExists(currentRootPath);
         var swapPath = GetSwapStoragePath(currentRootPath);
-        await DeleteDirectoryAsync(swapPath, cancellationToken);
+        if (Directory.Exists(swapPath))
+            throw new IOException($"Сохранились файлы незавершённого отката: {swapPath}. Сохраните их перед повторным откатом.");
 
         var currentMoved = false;
         var previousMoved = false;
@@ -196,10 +196,8 @@ public sealed class UpdateService
 
             throw;
         }
-        finally
-        {
-            SafeDeleteDirectory(swapPath);
-        }
+        // A failed recovery may leave the only surviving current version in
+        // swapPath. Never remove it in a finally block.
     }
 
     public async Task<UpdateInfo> GetUpdateInfoAsync(string currentVersion, CancellationToken cancellationToken = default)
@@ -355,6 +353,7 @@ public sealed class UpdateService
         var package = await DownloadAndExtractAsync(downloadUrl, latestVersion, cancellationToken);
         string? newRootPath = null;
         string? previousVersionPath = null;
+        string? retainedPreviousPath = null;
         var previousVersionWasBusy = false;
         var previousVersionMoved = false;
 
@@ -370,7 +369,15 @@ public sealed class UpdateService
             EnsureManagerIsNotRunningInside(rootPath);
             DisableInternalCheckUpdatesForSiblingInstallations(rootPath);
 
+            if (currentInstallation is not null)
+                await new UpstreamDefaultsService().EnsureAsync(rootPath, currentInstallation.Version, cancellationToken);
             var preservedFiles = BackupPreservedFiles(rootPath);
+            newRootPath = GetUniquePath(Path.Combine(rootDirectory, BuildReleaseFolderName(package.Version)));
+            Directory.CreateDirectory(newRootPath);
+            CopyDirectory(package.SourceRoot, newRootPath);
+            RestorePreservedFiles(newRootPath, preservedFiles);
+            if (new ZapretDiscoveryService().TryLoad(newRootPath) is null)
+                throw new InvalidDataException("Новая установка zapret не прошла проверку.");
             if (serviceStatus.IsInstalled)
             {
                 await serviceManager.RemoveAsync();
@@ -387,8 +394,12 @@ public sealed class UpdateService
 
             await WaitForDriverReleaseAsync(rootPath, TimeSpan.FromSeconds(60));
             previousVersionPath = GetPreviousVersionStoragePath(rootPath);
-            await DeleteDirectoryAsync(previousVersionPath, cancellationToken);
             EnsureManagerStorageExists(rootPath);
+            if (Directory.Exists(previousVersionPath))
+            {
+                retainedPreviousPath = previousVersionPath + ".retained-" + Guid.NewGuid().ToString("N");
+                Directory.Move(previousVersionPath, retainedPreviousPath);
+            }
             if (ArePathsOnSameVolume(rootPath, previousVersionPath))
             {
                 try
@@ -425,11 +436,8 @@ public sealed class UpdateService
                 }
             }
 
-            newRootPath = GetUniquePath(Path.Combine(rootDirectory, BuildReleaseFolderName(package.Version)));
-            Directory.CreateDirectory(newRootPath);
-            CopyDirectory(package.SourceRoot, newRootPath);
-            RestorePreservedFiles(newRootPath, preservedFiles);
             DisableInternalCheckUpdatesForSiblingInstallations(newRootPath);
+            SafeDeleteDirectory(retainedPreviousPath);
 
             return new UpdateOperationResult
             {
@@ -459,6 +467,12 @@ public sealed class UpdateService
                 }
             }
 
+            if (retainedPreviousPath is not null && Directory.Exists(retainedPreviousPath) &&
+                previousVersionPath is not null && !Directory.Exists(previousVersionPath))
+            {
+                try { Directory.Move(retainedPreviousPath, previousVersionPath); }
+                catch { /* Keep the retained backup available for recovery. */ }
+            }
             throw CreateFriendlyUpdateException(ex);
         }
         finally
@@ -490,6 +504,7 @@ public sealed class UpdateService
 
         ZipFile.ExtractToDirectory(zipPath, extractPath, overwriteFiles: true);
         var sourceRoot = FindExtractedRoot(extractPath);
+        UpstreamDefaultsService.Capture(sourceRoot);
 
         return new DownloadedPackage(tempRoot, sourceRoot, latestVersion);
     }
@@ -516,11 +531,11 @@ public sealed class UpdateService
         return candidate;
     }
 
-    private static Dictionary<string, byte[]> BackupPreservedFiles(string rootPath)
+    internal static Dictionary<string, byte[]> BackupPreservedFiles(string rootPath)
     {
         var backup = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var relativePath in PreservedRelativePaths)
+        foreach (var relativePath in PreservedRelativePaths.Concat(UpstreamDefaultsService.RelativePaths.Where(relative => UpstreamDefaultsService.ShouldPreserve(rootPath, relative))))
         {
             var fullPath = Path.Combine(rootPath, relativePath);
             if (File.Exists(fullPath))
@@ -559,7 +574,7 @@ public sealed class UpdateService
         }
     }
 
-    private static void RestorePreservedFiles(string rootPath, IReadOnlyDictionary<string, byte[]> backup)
+    internal static void RestorePreservedFiles(string rootPath, IReadOnlyDictionary<string, byte[]> backup)
     {
         foreach (var (relativePath, bytes) in backup)
         {
