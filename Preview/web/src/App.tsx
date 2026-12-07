@@ -1,0 +1,167 @@
+import {
+  Activity, Box, ChevronRight, CircleCheck, CircleHelp, FlaskConical, Gauge, Globe2, ListFilter, Send,
+  Settings2, Shield, X, Zap,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { sendToHost } from './contract';
+import { mock } from './mock';
+import type { Page, Scenario, Tone } from './model';
+import { Components } from './pages/Components';
+import { Diagnostics } from './pages/Diagnostics';
+import { Network } from './pages/Network';
+import { Overview } from './pages/Overview';
+import { Profiles } from './pages/Profiles';
+import { about, Settings } from './pages/Settings';
+import { Telegram } from './pages/Telegram';
+import { Dialog } from './ui/Dialog';
+import type { DialogSpec } from './ui/Dialog';
+import { IconButton, Status } from './ui/primitives';
+import { ScrollArea } from './ui/ScrollArea';
+import { Select } from './ui/Select';
+import { confirm, WorkspaceContext } from './workspace';
+
+const navigation = [
+  { id: 'overview', label: 'Обзор', icon: Gauge, screen: Overview },
+  { id: 'profiles', label: 'Конфиги', icon: ListFilter, screen: Profiles },
+  { id: 'telegram', label: 'Telegram', icon: Send, screen: Telegram },
+  { id: 'network', label: 'Сеть', icon: Globe2, screen: Network },
+  { id: 'components', label: 'Компоненты', icon: Box, screen: Components },
+  { id: 'diagnostics', label: 'Диагностика', icon: Activity, screen: Diagnostics },
+  { id: 'settings', label: 'Настройки', icon: Settings2, screen: Settings },
+] as const;
+
+const scenarios: { value: Scenario; label: string }[] = [
+  { value: 'running', label: 'Работает вручную' }, { value: 'first', label: 'Первый запуск' },
+  { value: 'stopped', label: 'Остановлен' }, { value: 'service', label: 'Работает как служба' },
+  { value: 'update', label: 'Доступно обновление' }, { value: 'error', label: 'Ошибка запуска' },
+  { value: 'busy', label: 'Выполняется проверка' },
+];
+
+export function App() {
+  const state = useSyncExternalStore(mock.subscribe, mock.getSnapshot);
+  const [page, setPage] = useState<Page>('overview');
+  const [sheet, setSheet] = useState<DialogSpec | null>(null);
+  const [reset, setReset] = useState(0);
+  const [notice, setNotice] = useState<{ text: string; tone: Tone } | null>(null);
+  const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches);
+  const dirty = useRef(false);
+  const registerDirty = useCallback((value: boolean) => { dirty.current = value; }, []);
+  const firstRender = useRef(true);
+  const active = navigation.find(item => item.id === page)!;
+  const Screen = active.screen;
+  const theme = state.general.theme === 'system' ? systemLight ? 'light' : 'dark' : state.general.theme;
+  const activeIssue = state.zapret === 'error';
+
+  useEffect(() => {
+    const query = matchMedia('(prefers-color-scheme: light)');
+    const onChange = (event: MediaQueryListEvent) => setSystemLight(event.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    sendToHost({ type: 'appearance', theme });
+  }, [theme]);
+
+  useEffect(() => {
+    const ready = requestAnimationFrame(() => requestAnimationFrame(() => sendToHost({ type: 'ready' })));
+    window.chrome?.webview?.addEventListener('message', (event: Event) => {
+      if ((event as MessageEvent).data?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
+    });
+    return () => cancelAnimationFrame(ready);
+  }, []);
+
+  useEffect(() => {
+    if (!firstRender.current) document.querySelector<HTMLElement>('main h1')?.focus({ preventScroll: true });
+    firstRender.current = false;
+  }, [page]);
+
+  useEffect(() => {
+    if (state.notice) notify(state.notice.text, state.notice.tone);
+  }, [state.notice]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  function notify(text: string, tone: Tone = 'ok') { setNotice({ text, tone }); }
+
+  function switchPage(next: Page) {
+    if (next === page) return;
+    if (!dirty.current) setPage(next);
+    else confirm(workspace, 'Оставить несохранённые изменения?',
+      'Черновик этой страницы будет сброшен. Чтобы сохранить его, вернитесь к форме.',
+      'Не сохранять', () => setPage(next), true);
+  }
+
+  function switchScenario(next: Scenario) {
+    const load = () => {
+      mock.loadScenario(next);
+      setReset(value => value + 1);
+      setNotice(null);
+    };
+    if (dirty.current) confirm(workspace, 'Сменить сценарий?',
+      'Новый сценарий сбросит несохранённые изменения на этой странице.', 'Сменить сценарий', load, true);
+    else load();
+  }
+
+  const workspace = {
+    state, navigate: switchPage, dispatch: (request: Parameters<typeof mock.dispatch>[0]) => mock.dispatch(request),
+    dialog: setSheet, notify, registerDirty,
+  };
+
+  function nav(items: typeof navigation[number][]) {
+    return items.map(({ id, label, icon: Icon }) => <button key={id} type="button" className="nav-item"
+      aria-current={page === id ? 'page' : undefined} onClick={() => switchPage(id)} title={label}>
+      <Icon size={16} aria-hidden /><span>{label}</span>
+      {id === 'diagnostics' && activeIssue && <i className="nav-alert" />}
+    </button>);
+  }
+
+  return <WorkspaceContext.Provider value={workspace}>
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="branding">
+          <div className="brand-mark"><Zap size={19} aria-hidden /></div>
+          <div className="brand-copy"><strong>ZapretManager</strong><small>Рабочее пространство</small></div>
+        </div>
+        <nav aria-label="Основная навигация">
+          <div className="nav-group"><div className="nav-label">Управление</div>{nav(navigation.slice(0, 4))}</div>
+          <div className="nav-group"><div className="nav-label">Система</div>{nav(navigation.slice(4))}</div>
+        </nav>
+        <div className="sidebar-footer">
+          <div className="preview-label"><FlaskConical size={14} aria-hidden /><span>Демо-сценарий</span></div>
+          <Select label="Демо-сценарий" className="scenario-select" value={state.scenario} options={scenarios}
+            onChange={value => switchScenario(value as Scenario)} />
+          <div className="sidebar-meta"><span>2.0 Preview</span><IconButton label="О приложении" icon={CircleHelp} kind="quiet" onClick={() => about(workspace)} /></div>
+        </div>
+      </aside>
+      <div className="workspace">
+        <div className="location-bar">
+          <div className="breadcrumb"><Shield size={15} aria-hidden /><span>Управление Zapret</span><ChevronRight size={13} aria-hidden /><strong>{active.label}</strong></div>
+          <div className="sandbox-label"><FlaskConical size={14} aria-hidden />Предпросмотр</div>
+        </div>
+        <main key={page + '/' + reset} className={page === 'profiles' ? 'main table-main' : 'main'}>
+          {page === 'profiles' ? <Screen /> : <ScrollArea label={active.label} className="page-scroll"><Screen /></ScrollArea>}
+        </main>
+        <footer className="status-bar">
+          <Status tone={activeIssue ? 'error' : state.zapret === 'stopped' ? 'muted' : 'ok'}>
+            {activeIssue ? 'Ошибка запуска' : state.zapret === 'stopped' ? 'Zapret остановлен' : 'Zapret работает'}
+          </Status>
+          <span>{state.run?.status === 'running' ? `Проверка · ${state.run.done} из ${state.run.ids.length}`
+            : state.operation ?? 'Демонстрационные данные'}</span>
+        </footer>
+      </div>
+    </div>
+    {sheet && <Dialog spec={sheet} onClose={() => setSheet(null)} />}
+    <div className="notification-region" role="status" aria-live="polite">
+      {notice && <div className="toast" data-tone={notice.tone}>
+        <CircleCheck size={17} aria-hidden /><span>{notice.text}</span>
+        <IconButton label="Закрыть уведомление" icon={X} kind="quiet" onClick={() => setNotice(null)} />
+      </div>}
+    </div>
+  </WorkspaceContext.Provider>;
+}

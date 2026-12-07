@@ -1,0 +1,75 @@
+import { AlertTriangle, Check, CircleX, FileText, Pencil, Play, RotateCw, Trash2 } from 'lucide-react';
+import { checks, launchProblem } from '../demo';
+import { editList } from '../list-editor';
+import type { DiagnosticCheck } from '../model';
+import { Button, PageHeader, Progress } from '../ui/primitives';
+import { confirm, openReport, useWorkspace } from '../workspace';
+
+function CheckRow({ check }: { check: DiagnosticCheck }) {
+  const { tone, action } = check;
+  const Icon = tone === 'ok' ? Check : tone === 'error' ? CircleX : AlertTriangle;
+  return <li className="check-row" data-tone={tone}>
+    <div className="check-symbol"><Icon size={16} aria-hidden /></div>
+    <div><strong>{check.name}</strong><p>{check.detail}</p>{action && <p className="check-action">{action}</p>}</div>
+    <span className="check-caption">{tone === 'ok' ? 'Пройдено' : tone === 'error' ? 'Ошибка' : 'Внимание'}</span>
+  </li>;
+}
+
+export function Diagnostics() {
+  const ctx = useWorkspace();
+  const { state, dispatch } = ctx;
+  const diagnostic = state.diagnostic;
+  const needsLaunchCheck = state.zapret === 'error' && !diagnostic.checks.some(item => item.name === launchProblem.name);
+  const visible = needsLaunchCheck && !diagnostic.busy ? [launchProblem, ...diagnostic.checks] : diagnostic.checks;
+  const warnings = visible.filter(check => check.tone !== 'ok');
+  const passed = visible.filter(check => check.tone === 'ok');
+  const errors = warnings.filter(check => check.tone === 'error').length;
+  const total = checks.length + (state.zapret === 'error' ? 1 : 0);
+
+  function report() {
+    openReport(ctx, 'Отчёт диагностики', ['ZapretManager · демонстрационная диагностика', '',
+      ...visible.flatMap(check => [`${check.tone === 'ok' ? 'OK' : check.tone === 'error' ? 'Ошибка' : 'Внимание'} · ${check.name}`,
+        check.detail, ...(check.action ? [check.action] : []), ''])].join('\n'));
+  }
+
+  function maintenance(tool: 'hosts' | 'discord') {
+    confirm(ctx, tool === 'hosts' ? 'Обновить файл hosts?' : 'Очистить кэш Discord?',
+      tool === 'hosts' ? 'Будет заменён демонстрационный файл hosts.' : 'Будет смоделирована очистка кэша Discord.',
+      tool === 'hosts' ? 'Обновить hosts' : 'Очистить кэш', () => dispatch({ operation: 'maintenance', payload: { tool } }),
+      tool === 'discord');
+  }
+
+  return <div className="page diagnostics-page">
+    <PageHeader title="Диагностика" description="Проверяйте окружение Windows и разбирайте ошибки запуска.">
+      <Button icon={FileText} disabled={!visible.length} onClick={report}>Отчёт</Button>
+      <Button kind="primary" icon={visible.length ? RotateCw : Play} busy={diagnostic.busy}
+        onClick={() => dispatch({ operation: 'runDiagnostics', payload: {} })}>{visible.length ? 'Проверить снова' : 'Запустить диагностику'}</Button>
+    </PageHeader>
+    {diagnostic.busy && <div className="diagnostic-progress">
+      <span>Выполняется проверка · {diagnostic.done} из {total}</span><Progress done={diagnostic.done} total={total} label="Диагностика" />
+    </div>}
+    {!visible.length && !diagnostic.busy && <div className="diagnostic-empty">
+      <strong>Диагностика ещё не проводилась</strong><p>Запустите проверку, чтобы увидеть состояние системы и сетевого окружения.</p>
+    </div>}
+    {!!visible.length && <div className="diagnostic-summary">
+      <span><Check size={16} aria-hidden /><strong>{passed.length}</strong> пройдено</span>
+      <span data-tone={warnings.length > errors ? 'warn' : undefined}><AlertTriangle size={16} aria-hidden /><strong>{warnings.length - errors}</strong> предупреждения</span>
+      <span data-tone={errors ? 'error' : undefined}><CircleX size={16} aria-hidden /><strong>{errors}</strong> ошибок</span>
+    </div>}
+    {!!warnings.length && <section className="diagnostic-group">
+      <h2>Требуют внимания</h2><ul>{warnings.map(check => <CheckRow key={check.name} check={check} />)}</ul>
+    </section>}
+    {!!passed.length && <section className="diagnostic-group">
+      <h2>Пройденные проверки</h2><ul>{passed.map(check => <CheckRow key={check.name} check={check} />)}</ul>
+    </section>}
+    <section className="diagnostic-group maintenance">
+      <h2>Обслуживание</h2>
+      <div className="actions">
+        <Button icon={Pencil} onClick={() => editList(ctx, 'hosts')}>Редактор hosts</Button>
+        <Button icon={RotateCw} disabled={!!state.operation} onClick={() => maintenance('hosts')}>Обновить hosts</Button>
+        <Button icon={Trash2} disabled={!!state.operation} onClick={() => maintenance('discord')}>Очистить кэш Discord</Button>
+        <Button icon={FileText} onClick={() => openReport(ctx, 'Журнал приложения', state.logs.join('\n') || 'Журнал пока пуст.')}>Журнал приложения</Button>
+      </div>
+    </section>
+  </div>;
+}

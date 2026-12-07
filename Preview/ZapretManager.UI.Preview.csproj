@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationIcon>..\Assets\zapret-manager.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <Content Include="web\dist\index.html;web\dist\main.js;web\dist\main.css;web\dist\favicon.ico">
+      <Link>ui\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <None Update="FrameFlow-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Resource Include="..\Assets\zapret-manager.ico" Link="preview.ico" />
+  </ItemGroup>
+  <Target Name="BuildPreviewFrontend" BeforeTargets="PrepareForBuild">
+    <Exec Command="npm run build" WorkingDirectory="$(MSBuildProjectDirectory)\web" />
+  </Target>
+</Project>
