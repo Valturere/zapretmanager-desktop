@@ -3,7 +3,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { sendToHost } from './contract';
-import { mock } from './mock';
+import type { WorkspaceAdapter } from './contract';
 import { activeProbe } from './probe';
 import type { Page, Scenario, Tone } from './model';
 import { Components } from './pages/Components';
@@ -37,8 +37,9 @@ const scenarios: { value: Scenario; label: string }[] = [
   { value: 'busy', label: 'Выполняется проверка' },
 ];
 
-export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
-  const state = useSyncExternalStore(mock.subscribe, mock.getSnapshot);
+export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceAdapter; initialPage?: Page }) {
+  const state = useSyncExternalStore(adapter.subscribe, adapter.getSnapshot);
+  const preview = Boolean(adapter.loadScenario);
   const [page, setPage] = useState<Page>(initialPage);
   const [sheet, setSheet] = useState<DialogSpec | null>(null);
   const [reset, setReset] = useState(0);
@@ -78,8 +79,8 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
       const message = (event as MessageEvent).data;
       if (message?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
       if (message?.type !== 'prepareRelease' || !Number.isInteger(message.request)) return;
-      const snapshot = mock.getSnapshot();
-      const busy = snapshot.operation || activeProbe(snapshot) || snapshot.diagnostic.busy;
+      const snapshot = adapter.getSnapshot();
+      const busy = preview && (snapshot.operation || activeProbe(snapshot) || snapshot.diagnostic.busy);
       if (dirty.current || busy || document.querySelector('dialog[open]')) {
         notify(dirty.current ? 'Сначала сохраните или отмените изменения.'
           : busy ? 'Дождитесь завершения операции или отмените её.'
@@ -87,15 +88,16 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
         sendToHost({ type: 'releaseResponse', request: message.request });
         return;
       }
-      sendToHost({ type: 'releaseResponse', request: message.request,
-        resume: { page: currentPage.current, snapshot } });
+      sendToHost(preview
+        ? { type: 'releaseResponse', request: message.request, resume: { page: currentPage.current, snapshot } }
+        : { type: 'releaseResponse', request: message.request, page: currentPage.current });
     }
     host?.addEventListener('message', receive);
     return () => {
       cancelAnimationFrame(paint);
       host?.removeEventListener('message', receive);
     };
-  }, []);
+  }, [adapter, preview]);
 
   useEffect(() => {
     if (!firstRender.current) document.querySelector<HTMLElement>('main h1')?.focus({ preventScroll: true });
@@ -124,7 +126,7 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
 
   function switchScenario(next: Scenario) {
     const load = () => {
-      mock.loadScenario(next);
+      adapter.loadScenario?.(next);
       setReset(value => value + 1);
       setNotice(null);
     };
@@ -134,9 +136,8 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
   }
 
   const workspace = {
-    state, navigate: switchPage, dispatch: (request: Parameters<typeof mock.dispatch>[0]) => mock.dispatch(request),
-    loadZapretReleases: (query: Parameters<typeof mock.loadZapretReleases>[0], signal: AbortSignal) =>
-      mock.loadZapretReleases(query, signal),
+    state, preview, navigate: switchPage, dispatch: adapter.dispatch, loadZapretReleases: adapter.loadZapretReleases,
+    readList: adapter.readList, writeList: adapter.writeList,
     dialog: setSheet, notify, registerDirty,
   };
 
@@ -160,9 +161,9 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
           <div className="nav-group"><div className="nav-label">Система</div>{nav(navigation.slice(4))}</div>
         </nav>
         <div className="sidebar-footer">
-          <div className="preview-label"><FlaskConical size={14} aria-hidden /><span>Демо-сценарий</span></div>
+          {preview && <><div className="preview-label"><FlaskConical size={14} aria-hidden /><span>Демо-сценарий</span></div>
           <Select label="Демо-сценарий" className="scenario-select" value={state.scenario} options={scenarios}
-            onChange={value => switchScenario(value as Scenario)} />
+            onChange={value => switchScenario(value as Scenario)} /></>}
           <div className="sidebar-meta"><span>Версия 2.0</span><IconButton label="О приложении" icon={CircleHelp} kind="quiet" onClick={() => about(workspace)} /></div>
         </div>
       </aside>
@@ -177,7 +178,7 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
           </Status>
           <span className="status-message" role="status" data-tone={notice?.tone}>
             {notice?.text ?? (run ? `Проверка · ${run.done} из ${run.ids.length}`
-              : state.operation ?? 'Демонстрационные данные')}
+              : state.operation ?? (preview ? 'Демонстрационные данные' : ''))}
           </span>
         </footer>
       </div>

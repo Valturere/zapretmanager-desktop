@@ -32,6 +32,10 @@ export function Overview() {
   const candidateIds = installation?.profiles.filter(profile => !state.hidden.includes(profile.id)).map(profile => profile.id) ?? [];
   function auto() {
     if (!installed) {
+      if (!ctx.preview) {
+        navigate('components');
+        return;
+      }
       confirm(ctx, 'Начать автоматическую настройку?',
         'В демонстрации Zapret будет установлен, а лучший профиль запустится после проверки.',
         'Установить и подобрать', () => {
@@ -40,7 +44,7 @@ export function Overview() {
         });
       return;
     }
-    dispatch({ operation: 'runProbe', payload: { mode: 'connectivity', ids: candidateIds, targets: defaultTargets, auto: true } });
+    dispatch({ operation: 'runProbe', payload: { mode: 'connectivity', ids: candidateIds, targets: ctx.preview ? defaultTargets : [], auto: true } });
     navigate('profiles');
   }
 
@@ -84,7 +88,7 @@ export function Overview() {
             <small>{service ? 'Профиль доступен для автозапуска' : 'Запуск Zapret в фоне'}</small></div>
           <Status tone={service ? 'ok' : 'muted'}>{service ? 'Установлена' : 'Не установлена'}</Status>
           <Button kind="quiet" disabled={!installed || !!operation} onClick={() => service
-            ? confirm(ctx, 'Удалить службу Windows?', 'В демонстрации Zapret остановится и служба будет удалена.',
+            ? confirm(ctx, 'Удалить службу Windows?', 'Служба Zapret будет остановлена и удалена.',
               'Удалить службу', send({ operation: 'setService', payload: { enabled: false } }), true)
             : installService(ctx, state.activeProfile)}>{service ? 'Удалить' : 'Установить'}</Button>
         </div>
@@ -99,7 +103,8 @@ export function Overview() {
         <div className="service-row">
           <ArrowDownToLine size={18} aria-hidden /><div><strong>Обновления</strong>
             <small>{updates.length ? updates.map(({ id }) => componentNames[id]).join(', ') : 'Текущий канал · ' + (state.general.channel === 'stable' ? 'стабильный' : 'предварительный')}</small></div>
-          <Status tone={updates.length ? 'warn' : 'muted'}>{updates.length ? `Доступно: ${updates.length}` : 'Нет обновлений'}</Status>
+          <Status tone={updates.length ? 'warn' : 'muted'}>{updates.length ? `Доступно: ${updates.length}`
+            : ctx.preview || components.zapret.available ? 'Нет обновлений' : 'Не проверены'}</Status>
           <Button kind="quiet" disabled={!!operation} onClick={updates.length ? () => navigate('components') : send({ operation: 'checkUpdates', payload: {} })}>
             {updates.length ? 'Открыть' : 'Проверить'}</Button>
         </div>

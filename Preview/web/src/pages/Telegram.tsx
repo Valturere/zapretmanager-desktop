@@ -20,8 +20,11 @@ export function Telegram() {
   const bufferError = integerError(draft.buffer, 1, 65536);
   const poolError = integerError(draft.pool, 0, 100);
   const logError = integerError(draft.logSize, 1, 1000);
-  const h2Disabled = !draft.cloudflare || draft.noSecure;
-  const proxyLink = 'tg://proxy?' + new URLSearchParams({ server: 'preview.invalid', port: state.telegram.port, secret: state.telegram.secret });
+  const h2Disabled = !draft.cloudflare || draft.noSecure || (!ctx.preview && draft.forceTestDc);
+  const host = ['0.0.0.0', '::', '[::]'].includes(state.telegram.host) ? '127.0.0.1' : state.telegram.host;
+  const proxyLink = 'tg://proxy?' + new URLSearchParams({
+    server: ctx.preview ? 'preview.invalid' : host, port: state.telegram.port, secret: state.telegram.secret,
+  });
 
   function proxyAction(action: 'start' | 'stop' | 'restart') {
     dispatch({ operation: 'toggleTelegram', payload: { action } });
@@ -35,7 +38,7 @@ export function Telegram() {
   function showConnection() {
     ctx.dialog({
       title: 'Добавление прокси в Telegram',
-      description: 'Это пример ссылки подключения. Адрес preview.invalid используется только для предпросмотра.',
+      description: ctx.preview ? 'Это пример ссылки подключения. Адрес preview.invalid используется только для предпросмотра.' : undefined,
       body: close => <>
         <div className="dialog-content"><code className="wrapping-code">{proxyLink}</code></div>
         <footer className="dialog-actions"><Button onClick={close}>Закрыть</Button>
@@ -46,8 +49,8 @@ export function Telegram() {
 
   return <div className="page settings-page">
     <PageHeader title="Telegram" description="Управляйте TG WS Proxy и параметрами подключения Telegram.">
-      <Button icon={FileText} onClick={() => openReport(ctx, 'Журнал TG WS Proxy',
-        `TG WS Proxy · демонстрационный журнал\n\n${state.logs.join('\n')}`)}>Журнал</Button>
+      {ctx.preview && <Button icon={FileText} onClick={() => openReport(ctx, 'Журнал TG WS Proxy',
+        `TG WS Proxy · демонстрационный журнал\n\n${state.logs.join('\n')}`)}>Журнал</Button>}
     </PageHeader>
     <div className="service-banner">
       <div className="service-icon"><Send size={20} aria-hidden /></div>
@@ -62,14 +65,14 @@ export function Telegram() {
       </div>
     </div>
     <Section title="Подключение">
-      <Setting label="Быстрая настройка" hint="Заполняет форму демонстрационными значениями.">
+      {ctx.preview && <Setting label="Быстрая настройка" hint="Заполняет форму демонстрационными значениями.">
         <Button icon={WandSparkles} onClick={() => setDraft({ ...telegramDefaults })}>Автонастройка</Button>
-      </Setting>
+      </Setting>}
       <div className="field-pair">
         <Setting label="Host"><Input label="Host" value={draft.host} error={hostError} onChange={event => set('host', event.target.value)} /></Setting>
         <Setting label="Port"><Input label="Port" inputMode="numeric" value={draft.port} error={portError} onChange={event => set('port', event.target.value)} /></Setting>
       </div>
-      <Setting label="Secret" hint="Ключ из демонстрационного подключения.">
+      <Setting label="Secret" hint={ctx.preview ? 'Ключ из демонстрационного подключения.' : undefined}>
         <div className="actions secret-field">
           <Input label="Secret" type={showSecret ? 'text' : 'password'} value={draft.secret} error={secretError}
             autoComplete="off" spellCheck={false} onChange={event => set('secret', event.target.value)} />
@@ -84,32 +87,43 @@ export function Telegram() {
       <Setting label="Автозапуск прокси" hint="Запускать TG WS Proxy вместе с ZapretManager.">
         <Switch label="Автозапуск прокси" checked={draft.autostart} onChange={value => set('autostart', value)} />
       </Setting>
-      <Setting label="Подключить Telegram" hint={dirty ? 'Ссылка использует сохранённый порт и Secret.' : 'Демонстрационная ссылка подключения.'}>
+      <Setting label="Подключить Telegram" hint={dirty ? 'Ссылка использует сохранённый порт и Secret.'
+        : ctx.preview ? 'Демонстрационная ссылка подключения.' : undefined}>
         <div className="actions">
-          <IconButton label="Копировать ссылку Telegram" icon={Copy} onClick={() => void copyText(proxyLink, ctx.notify, 'Ссылка скопирована')} />
-          <Button icon={Send} onClick={showConnection}>Добавить в Telegram</Button>
+          <IconButton label="Копировать ссылку Telegram" icon={Copy} disabled={!ctx.preview && (!installed || !state.telegram.secret)}
+            onClick={() => void copyText(proxyLink, ctx.notify, 'Ссылка скопирована')} />
+          <Button icon={Send} disabled={!ctx.preview && (!installed || !state.telegram.secret)} onClick={showConnection}>Добавить в Telegram</Button>
         </div>
       </Setting>
     </Section>
     <Section title="Cloudflare">
       <Setting label="Cloudflare Proxy"><Switch label="Cloudflare Proxy" checked={draft.cloudflare} onChange={value => set('cloudflare', value)} /></Setting>
+      {!ctx.preview && <Setting label="Использовать свои домены">
+        <Switch label="Использовать свои домены" checked={!!draft.domainsEnabled} disabled={!draft.cloudflare}
+          onChange={value => set('domainsEnabled', value)} />
+      </Setting>}
       <Setting label="Пользовательские домены" hint="По одному домену в строке. Пустое поле использует встроенный список.">
-        <TextLines label="Пользовательские домены Cloudflare" value={draft.domains} placeholder="proxy.example.test" disabled={!draft.cloudflare}
+        <TextLines label="Пользовательские домены Cloudflare" value={draft.domains} placeholder="proxy.example.test"
+          disabled={!draft.cloudflare || (!ctx.preview && !draft.domainsEnabled)}
           onChange={value => set('domains', value)} />
       </Setting>
-      <Setting label="Cloudflare Worker"><Input label="Cloudflare Worker" placeholder="worker.example.test" disabled={!draft.cloudflare}
+      {!ctx.preview && <Setting label="Использовать Worker">
+        <Switch label="Использовать Worker" checked={!!draft.workerEnabled} onChange={value => set('workerEnabled', value)} />
+      </Setting>}
+      <Setting label="Cloudflare Worker"><Input label="Cloudflare Worker" placeholder="worker.example.test"
+        disabled={ctx.preview ? !draft.cloudflare : !draft.workerEnabled}
         value={draft.worker} onChange={event => set('worker', event.target.value)} /></Setting>
-      <Setting label="HTTP/2 для медиа" hint={h2Disabled ? 'Требуется включённый Cloudflare Proxy и TLS.' : 'Мультиплексирует запросы к медиа через Cloudflare.'}>
-        <Switch label="HTTP/2 для медиа" checked={draft.http2 && !h2Disabled} disabled={h2Disabled} onChange={value => set('http2', value)} />
+      <Setting label="HTTP/2 для медиа" hint={h2Disabled ? 'Требуются Cloudflare Proxy, TLS и обычные датацентры.' : 'Мультиплексирует запросы к медиа через Cloudflare.'}>
+        <Switch label="HTTP/2 для медиа" checked={draft.http2} disabled={h2Disabled} onChange={value => set('http2', value)} />
       </Setting>
       <Setting label="Отключить TLS (no_secure)" hint="Соединения с Cloudflare Proxy и Worker перейдут на открытый HTTP.">
-        <Switch label="Отключить TLS" checked={draft.noSecure} disabled={!draft.cloudflare} onChange={value => set('noSecure', value)} />
+        <Switch label="Отключить TLS" checked={draft.noSecure} disabled={!draft.cloudflare && !draft.workerEnabled} onChange={value => set('noSecure', value)} />
       </Setting>
-      {draft.noSecure && draft.cloudflare && <Callout>Соединение с Cloudflare не шифруется. HTTP/2 для медиа недоступен.</Callout>}
+      {draft.noSecure && (draft.cloudflare || draft.workerEnabled) && <Callout>Соединение с Cloudflare не шифруется. HTTP/2 для медиа недоступен.</Callout>}
       <Setting label="Проверка маршрута"><div className="actions">
         <Button icon={BookOpen} onClick={() => sendToHost({ type: 'openLink', id: 'guide' })}>Инструкция</Button>
-        <Button disabled={!draft.cloudflare || operation} onClick={() => dispatch({ operation: 'testCloudflare',
-          payload: { domains: [...draft.domains.split(/[,\n]+/), draft.worker].map(value => value.trim()).filter(Boolean) } })}>Проверить</Button>
+        {ctx.preview && <Button disabled={!draft.cloudflare || operation} onClick={() => dispatch({ operation: 'testCloudflare',
+          payload: { domains: [...draft.domains.split(/[,\n]+/), draft.worker].map(value => value.trim()).filter(Boolean) } })}>Проверить</Button>}
       </div></Setting>
     </Section>
     <Section title="Дополнительные параметры" collapsible>
@@ -129,7 +143,8 @@ export function Telegram() {
         <Button onClick={() => ctx.navigate('components')}>Обновления</Button>
       </div></Setting>
     </Section>
-    <FormActions label="Сохранить настройки Telegram" dirty={dirty} invalid={!!(portError || hostError || secretError || bufferError || poolError || logError)}
+    <FormActions label="Сохранить настройки Telegram" dirty={dirty}
+      invalid={(!ctx.preview && (!installed || operation)) || !!(portError || hostError || secretError || bufferError || poolError || logError)}
       reset={reset} save={save} />
   </div>;
 }

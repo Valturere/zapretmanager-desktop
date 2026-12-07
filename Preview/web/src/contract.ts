@@ -7,7 +7,7 @@ export type ComponentAction = 'install' | 'update' | 'reinstall' | 'rollback' | 
 
 export type ZapretAction =
   | { action: 'manual'; tag: string }
-  | { action: 'attach'; path: string }
+  | { action: 'attach'; path?: string }
   | { action: Exclude<ComponentAction, 'attach'> };
 
 export interface ReleaseQuery {
@@ -40,20 +40,22 @@ export interface Operations {
   saveTelegram: TelegramSettings;
   saveNetwork: NetworkSettings;
   saveGeneral: GeneralSettings;
-  saveList: { id: ListId; value: string };
-  maintenance: { tool: 'hosts' | 'discord' | 'ipset' | 'restoreIpSet' };
+  saveList: { id: ListId; value: string; original?: string };
+  maintenance: { tool: 'hosts' | 'discord' | 'ipset' | 'restoreIpSet' | 'restoreFakes' };
 }
 
 export type BackendRequest = {
   [Name in keyof Operations]: { operation: Name; payload: Operations[Name] };
 }[keyof Operations];
 
-export interface PreviewAdapter {
+export interface WorkspaceAdapter {
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => Snapshot;
   dispatch(request: BackendRequest): void;
-  loadScenario(scenario: Scenario): void;
+  loadScenario?(scenario: Scenario): void;
   loadZapretReleases(query: ReleaseQuery, signal: AbortSignal): Promise<ReleasePage>;
+  readList?(id: ListId): Promise<string>;
+  writeList?(id: ListId, value: string, original: string): Promise<void>;
 }
 
 export interface PreviewResume {
@@ -64,8 +66,12 @@ export interface PreviewResume {
 type HostMessage =
   | { type: 'appearance'; theme: 'dark' | 'light' }
   | { type: 'ready' }
-  | { type: 'releaseResponse'; request: number; resume?: PreviewResume }
-  | { type: 'openLink'; id: LinkId };
+  | { type: 'connect' }
+  | { type: 'releaseResponse'; request: number; resume?: PreviewResume; page?: Page }
+  | { type: 'openLink'; id: LinkId }
+  | { type: 'request'; id: string; request: BackendRequest | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
+      | { operation: 'readList'; payload: { id: ListId } } }
+  | { type: 'cancelRequest'; id: string };
 
 declare global {
   interface Window {

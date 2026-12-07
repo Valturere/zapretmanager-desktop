@@ -58,6 +58,7 @@ export function demoCatalog(mode: CatalogMode) {
 
 export function demoInstallation(releaseInfo: ZapretRelease, path: string, identity: string): ZapretInstallation {
   const engine = releaseInfo.engine;
+  if (!engine) throw new Error('В демо-релизе отсутствует ядро.');
   const names = engine.lua ? luaNames : originalNames;
   const profiles: ConfigProfile[] = names.map((name, index) => ({
     id: String(index + 1), name, format: engine.lua ? 'Lua' : 'BAT',

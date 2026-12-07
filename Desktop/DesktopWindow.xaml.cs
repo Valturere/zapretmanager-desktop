@@ -1,0 +1,499 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Net.Http;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
+using ZapretManager.Services;
+using Forms = System.Windows.Forms;
+
+namespace ZapretManager.Desktop;
+
+public partial class DesktopWindow : Window
+{
+    private const string Host = "zapretmanager.local";
+    private const string Entry = "https://" + Host + "/index.html";
+    private const string RuntimeDownload = "https://developer.microsoft.com/microsoft-edge/webview2/#download";
+    private static readonly IReadOnlyDictionary<string, string> LocalResources = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["/index.html"] = "text/html; charset=utf-8",
+        ["/main.js"] = "text/javascript; charset=utf-8",
+        ["/main.css"] = "text/css; charset=utf-8",
+        ["/favicon.ico"] = "image/vnd.microsoft.icon"
+    };
+    private static readonly IReadOnlyDictionary<string, string> Links = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["project"] = "https://github.com/Valturere/zapretmanager-desktop",
+        ["manager"] = "https://github.com/Valturere/zapretmanager-desktop/releases",
+        ["zapret"] = "https://github.com/Flowseal/zapret-discord-youtube/releases",
+        ["telegram"] = "https://github.com/Flowseal/tg-ws-proxy/releases",
+        ["guide"] = "https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfProxy.md",
+        ["license"] = "https://www.gnu.org/licenses/gpl-3.0.html"
+    };
+    private static readonly HashSet<string> Pages = new(StringComparer.Ordinal)
+    {
+        "overview", "profiles", "telegram", "network", "components", "diagnostics", "settings"
+    };
+
+    private readonly DesktopSession _session;
+    private readonly Forms.NotifyIcon _tray;
+    private readonly System.Drawing.Icon? _icon;
+    private readonly string _browserData;
+    private readonly DispatcherTimer _poll = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly DispatcherTimer _scheduledUpdates = new() { Interval = TimeSpan.FromSeconds(30) };
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly Dictionary<Guid, CancellationTokenSource> _requests = [];
+    private WebView2? _browser;
+    private Task _browserExit = Task.CompletedTask;
+    private Guid? _activeOperation;
+    private string? _activeName;
+    private int _releaseId;
+    private bool _ready;
+    private bool _connected;
+    private bool _releasePending;
+    private bool _closing;
+    private bool _quit;
+    private bool _light;
+    private bool _needsRuntime;
+    private bool _checkingInBackground;
+    private string _page = "overview";
+
+    internal DesktopWindow(string? isolatedDirectory)
+    {
+        InitializeComponent();
+        _browserData = Path.Combine(isolatedDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZapretManager"), "WebView2");
+        _session = new DesktopSession(isolatedDirectory is null ? new AppSettingsService() : new AppSettingsService(isolatedDirectory),
+            isolatedDirectory is not null);
+        _session.Changed += SendSnapshot;
+        _session.Initialize();
+        SetTheme(false);
+
+        _icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
+        var trayMenu = new Forms.ContextMenuStrip();
+        trayMenu.Items.Add("Открыть ZapretManager", null, (_, _) => Dispatcher.Invoke(BringToFront));
+        trayMenu.Items.Add("Выход", null, (_, _) => Dispatcher.Invoke(RequestExit));
+        _tray = new Forms.NotifyIcon
+        {
+            Icon = _icon ?? System.Drawing.SystemIcons.Application,
+            Text = "ZapretManager",
+            ContextMenuStrip = trayMenu,
+            Visible = true
+        };
+        _tray.DoubleClick += (_, _) => Dispatcher.Invoke(BringToFront);
+        _session.UpdateAvailable += version => _tray.ShowBalloonTip(5000, "ZapretManager",
+            $"Доступен Zapret {version}.", Forms.ToolTipIcon.Info);
+        _scheduledUpdates.Tick += async (_, _) =>
+        {
+            if (_activeOperation is not null || _checkingInBackground || !_session.ShouldCheckAutomatically) return;
+            _checkingInBackground = true;
+            try { await _session.CheckScheduledUpdatesAsync(_shutdown.Token); }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or JsonException or UnauthorizedAccessException) { }
+            finally { _checkingInBackground = false; }
+        };
+        _scheduledUpdates.Start();
+        _poll.Tick += (_, _) =>
+        {
+            try { _session.RefreshRuntime(); }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException) { }
+        };
+        StateChanged += (_, _) =>
+        {
+            MaximizeButton.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
+            if (WindowState == WindowState.Minimized && _session.MinimizeToTray) RequestHide();
+        };
+    }
+
+    internal void BringToFront()
+    {
+        if (_closing) return;
+        ShowInTaskbar = true;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) SystemCommands.RestoreWindow(this);
+        Activate();
+        _poll.Start();
+        _session.RefreshRuntime();
+        _ = InitializeBrowserAsync();
+    }
+
+    private async Task InitializeBrowserAsync()
+    {
+        if (_closing || _browser is not null || !IsVisible) return;
+        StartupPanel.Visibility = Visibility.Visible;
+        ReopenButton.Visibility = Visibility.Collapsed;
+        StartupMessage.Text = "Открываем интерфейс…";
+        var view = new WebView2 { Visibility = Visibility.Hidden, DefaultBackgroundColor = BrowserBackground };
+        _browser = view;
+        BrowserHost.Children.Add(view);
+        try
+        {
+            await _browserExit;
+            if (!ReferenceEquals(view, _browser)) return;
+            var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: _browserData);
+            if (!ReferenceEquals(view, _browser)) return;
+            await view.EnsureCoreWebView2Async(environment);
+            if (!ReferenceEquals(view, _browser)) return;
+            var web = view.CoreWebView2;
+            web.Settings.AreDevToolsEnabled = false;
+            web.Settings.AreHostObjectsAllowed = false;
+            web.Settings.AreDefaultContextMenusEnabled = false;
+            web.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            web.Settings.IsStatusBarEnabled = false;
+            web.Settings.IsPasswordAutosaveEnabled = false;
+            web.Settings.IsGeneralAutofillEnabled = false;
+            web.NavigationStarting += (_, args) => args.Cancel = args.Uri != Entry;
+            web.FrameNavigationStarting += (_, args) => args.Cancel = true;
+            web.NewWindowRequested += (_, args) => args.Handled = true;
+            web.DownloadStarting += (_, args) => args.Cancel = true;
+            web.PermissionRequested += (_, args) => args.State = CoreWebView2PermissionState.Deny;
+            web.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
+            web.WebResourceRequested += (_, args) =>
+            {
+                if (!AllowedResource(args.Request.Uri) || args.Request.Method != "GET")
+                {
+                    args.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+                    return;
+                }
+
+                var name = new Uri(args.Request.Uri).AbsolutePath;
+                var content = typeof(DesktopWindow).Assembly.GetManifestResourceStream("DesktopAssets." + name[1..]);
+                args.Response = content is null
+                    ? environment.CreateWebResourceResponse(null, 404, "Not Found", "")
+                    : environment.CreateWebResourceResponse(content, 200, "OK",
+                        $"Content-Type: {LocalResources[name]}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n" +
+                        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+            };
+            web.WebMessageReceived += ReceiveMessage;
+            web.NavigationCompleted += (_, args) =>
+            {
+                if (!ReferenceEquals(view, _browser)) return;
+                if (args.IsSuccess) view.Visibility = Visibility.Visible;
+                else ShowBrowserError("Не удалось открыть локальный интерфейс.");
+            };
+            web.Navigate(Entry);
+            await Task.Delay(TimeSpan.FromSeconds(12));
+            if (ReferenceEquals(view, _browser) && !_ready)
+                ShowBrowserError("Интерфейс не подтвердил готовность.");
+        }
+        catch (WebView2RuntimeNotFoundException)
+        {
+            if (ReferenceEquals(view, _browser)) ShowBrowserError("Для запуска нужен Microsoft Edge WebView2 Runtime.", true);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+        {
+            if (ReferenceEquals(view, _browser)) ShowBrowserError(ex.Message);
+        }
+    }
+
+    internal static bool AllowedResource(string source) =>
+        Uri.TryCreate(source, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.Host == Host &&
+        uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+        LocalResources.ContainsKey(uri.AbsolutePath);
+
+    private async void ReceiveMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        if (_closing || args.Source != Entry || sender is not CoreWebView2 web || !ReferenceEquals(web, _browser?.CoreWebView2)) return;
+        try
+        {
+            var json = args.WebMessageAsJson;
+            if (json.Length > 512 * 1024) return;
+            using var message = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 16 });
+            var data = message.RootElement;
+            if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("type", out var type) ||
+                type.ValueKind != JsonValueKind.String) return;
+            switch (type.GetString())
+            {
+                case "connect" when !_connected:
+                    _connected = true;
+                    SendSnapshot();
+                    break;
+                case "ready" when _connected && !_ready:
+                    _ready = true;
+                    _browser.Visibility = Visibility.Visible;
+                    StartupPanel.Visibility = Visibility.Collapsed;
+                    break;
+                case "appearance" when _connected && data.TryGetProperty("theme", out var theme) &&
+                                       theme.ValueKind == JsonValueKind.String:
+                    if (theme.GetString() is "light" or "dark") SetTheme(theme.GetString() == "light");
+                    break;
+                case "releaseResponse" when _releasePending && data.TryGetProperty("request", out var id) &&
+                                            id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var number) && number == _releaseId:
+                    _releasePending = false;
+                    if (data.TryGetProperty("page", out var page) && page.ValueKind == JsonValueKind.String &&
+                        Pages.Contains(page.GetString()!))
+                    {
+                        _page = page.GetString()!;
+                        _ = Dispatcher.BeginInvoke(HideAndRelease);
+                    }
+                    break;
+                case "openLink" when _ready && data.TryGetProperty("id", out var link) &&
+                                     link.ValueKind == JsonValueKind.String && Links.TryGetValue(link.GetString()!, out var url):
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose();
+                    break;
+                case "request" when _ready:
+                    var request = data.Deserialize<RequestMessage>(DesktopSession.Json);
+                    if (request is not null) await ExecuteRequestAsync(web, request);
+                    break;
+                case "cancelRequest" when _ready && data.TryGetProperty("id", out var cancel) &&
+                                          cancel.ValueKind == JsonValueKind.String && cancel.TryGetGuid(out var cancelId):
+                    if (_requests.TryGetValue(cancelId, out var cancellation)) cancellation.Cancel();
+                    break;
+            }
+        }
+        catch (JsonException) { }
+        catch (Win32Exception) { Send(web, new { type = "linkError" }); }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            if (ReferenceEquals(web, _browser?.CoreWebView2)) ShowBrowserError("Не удалось получить состояние ZapretManager.");
+        }
+    }
+
+    private async Task ExecuteRequestAsync(CoreWebView2 web, RequestMessage message)
+    {
+        var id = message.Id;
+        if (id == Guid.Empty || _requests.ContainsKey(id)) return;
+        if (message.Request is null || message.Request.Payload.ValueKind != JsonValueKind.Object ||
+            string.IsNullOrWhiteSpace(message.Request.Operation) || message.Request.Operation.Length > 40)
+        {
+            Send(web, new Response("response", id, false, null, "Некорректный запрос."));
+            return;
+        }
+
+        var operation = message.Request.Operation;
+        if (operation == "cancelProbe" && !message.Request.Payload.EnumerateObject().Any())
+        {
+            var stopped = false;
+            if (_activeName == "runProbe" && _activeOperation is { } running && _requests.TryGetValue(running, out var active))
+            {
+                active.Cancel();
+                stopped = true;
+            }
+            Send(web, new Response("response", id, stopped, null, stopped ? null : "Проверка не запущена."));
+            return;
+        }
+        var catalog = operation == "loadZapretReleases";
+        if ((!catalog && (_activeOperation is not null || _checkingInBackground)) || _requests.Count >= 8)
+        {
+            Send(web, new Response("response", id, false, null, "Дождитесь завершения текущей операции."));
+            return;
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        _requests.Add(id, cancellation);
+        try
+        {
+            if (!catalog)
+            {
+                _activeOperation = id;
+                _activeName = operation;
+                _session.Operation = operation switch
+                {
+                    "startZapret" => "Запуск Zapret",
+                    "stopZapret" => "Остановка Zapret",
+                    "checkUpdates" => "Проверка обновлений",
+                    "runDiagnostics" => "Диагностика",
+                    "runProbe" => "Проверка профилей",
+                    "zapretVersion" => "Подготовка сборки Zapret",
+                    _ => "Выполняется операция"
+                };
+                SendSnapshot();
+            }
+            var result = await _session.ExecuteAsync(operation, message.Request.Payload, cancellation.Token);
+            Send(web, new Response("response", id, true, result, null));
+        }
+        catch (Exception ex)
+        {
+            var error = ex switch
+            {
+                OperationCanceledException => "Операция отменена.",
+                JsonException => "Некорректные параметры операции.",
+                HttpRequestException => "Не удалось получить данные с GitHub.",
+                UnauthorizedAccessException => "Для операции требуются дополнительные права.",
+                Win32Exception => "Windows не смогла выполнить операцию. Проверьте права и состояние службы.",
+                ArgumentException or InvalidOperationException or InvalidDataException or TimeoutException => ex.Message,
+                _ => "Операцию не удалось выполнить."
+            };
+            Send(web, new Response("response", id, false, null, error));
+        }
+        finally
+        {
+            _requests.Remove(id);
+            if (!catalog)
+            {
+                _activeOperation = null;
+                _activeName = null;
+                _session.Operation = null;
+                _session.RefreshRuntime();
+                SendSnapshot();
+            }
+        }
+    }
+
+    private void SendSnapshot()
+    {
+        if (_connected && _browser?.CoreWebView2 is { } web)
+            Send(web, new { type = "snapshot", state = _session.Snapshot(), page = _page });
+    }
+
+    private void Send(CoreWebView2 web, object value)
+    {
+        if (ReferenceEquals(web, _browser?.CoreWebView2))
+            web.PostWebMessageAsJson(JsonSerializer.Serialize(value, DesktopSession.Json));
+    }
+
+    private void RequestHide()
+    {
+        if (!_ready)
+        {
+            HideAndRelease();
+            return;
+        }
+        if (_releasePending || _browser?.CoreWebView2 is not { } web) return;
+        _releasePending = true;
+        var id = ++_releaseId;
+        Send(web, new { type = "prepareRelease", request = id });
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (_releaseId == id) _releasePending = false;
+        };
+        timer.Start();
+    }
+
+    private void HideAndRelease()
+    {
+        Hide();
+        ShowInTaskbar = false;
+        _poll.Stop();
+        DisposeBrowser();
+    }
+
+    private void RequestExit()
+    {
+        if (_activeOperation is not null)
+        {
+            System.Windows.MessageBox.Show("Дождитесь окончания операции перед выходом.", "ZapretManager");
+            return;
+        }
+        _quit = true;
+        Close();
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!_quit && _session.CloseToTray)
+        {
+            e.Cancel = true;
+            RequestHide();
+        }
+        else if (_activeOperation is not null)
+        {
+            e.Cancel = true;
+        }
+        base.OnClosing(e);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closing = true;
+        _poll.Stop();
+        _scheduledUpdates.Stop();
+        _shutdown.Cancel();
+        _shutdown.Dispose();
+        foreach (var cancellation in _requests.Values.ToArray()) cancellation.Cancel();
+        DisposeBrowser();
+        _tray.Visible = false;
+        _tray.ContextMenuStrip?.Dispose();
+        _tray.Dispose();
+        _icon?.Dispose();
+        base.OnClosed(e);
+        System.Windows.Application.Current.Shutdown();
+    }
+
+    private void DisposeBrowser()
+    {
+        _connected = false;
+        _ready = false;
+        _releasePending = false;
+        if (_browser is not { } view) return;
+        _browser = null;
+        if (view.CoreWebView2 is { } web)
+        {
+            web.WebMessageReceived -= ReceiveMessage;
+            _browserExit = WaitForBrowserExitAsync(web.Environment, web.BrowserProcessId);
+        }
+        BrowserHost.Children.Remove(view);
+        view.Dispose();
+    }
+
+    private static async Task WaitForBrowserExitAsync(CoreWebView2Environment environment, uint id)
+    {
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnExited(object? sender, CoreWebView2BrowserProcessExitedEventArgs args)
+        {
+            if (args.BrowserProcessId == id) exited.TrySetResult();
+        }
+        environment.BrowserProcessExited += OnExited;
+        try { await exited.Task.WaitAsync(TimeSpan.FromSeconds(2)); }
+        catch (TimeoutException) { }
+        finally { environment.BrowserProcessExited -= OnExited; }
+    }
+
+    private void ShowBrowserError(string message, bool needsRuntime = false)
+    {
+        DisposeBrowser();
+        _needsRuntime = needsRuntime;
+        StartupMessage.Text = message;
+        StartupPanel.Visibility = Visibility.Visible;
+        ReopenButton.Content = needsRuntime ? "Установить WebView2 Runtime" : "Повторить запуск";
+        ReopenButton.Visibility = Visibility.Visible;
+    }
+
+    private async void RetryBrowser(object sender, RoutedEventArgs args)
+    {
+        if (_needsRuntime)
+        {
+            try { Process.Start(new ProcessStartInfo(RuntimeDownload) { UseShellExecute = true })?.Dispose(); }
+            catch (Win32Exception) { }
+            _needsRuntime = false;
+            ReopenButton.Content = "Повторить запуск";
+            return;
+        }
+        await InitializeBrowserAsync();
+    }
+
+    private void SetTheme(bool light)
+    {
+        _light = light;
+        Background = ColorBrush(light ? "#F8F8F6" : "#171819");
+        Foreground = ColorBrush(light ? "#30312E" : "#DAD9D6");
+        TitleBar.Background = ColorBrush(light ? "#EFEEEA" : "#1C1D1F");
+        TitleBar.BorderBrush = ColorBrush(light ? "#DADAD5" : "#303133");
+        if (_browser is not null) _browser.DefaultBackgroundColor = BrowserBackground;
+    }
+
+    private System.Drawing.Color BrowserBackground => _light
+        ? System.Drawing.Color.FromArgb(248, 248, 246)
+        : System.Drawing.Color.FromArgb(23, 24, 25);
+
+    private static System.Windows.Media.Brush ColorBrush(string hex)
+        => (System.Windows.Media.Brush)new BrushConverter().ConvertFromString(hex)!;
+
+    private void MinimizeWindow(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
+    private void ToggleMaximized(object sender, RoutedEventArgs e)
+    {
+        if (WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(this);
+        else SystemCommands.MaximizeWindow(this);
+    }
+    private void CloseWindow(object sender, RoutedEventArgs e) => Close();
+
+    private sealed record RequestMessage([property: JsonRequired] string Type, [property: JsonRequired] Guid Id,
+        [property: JsonRequired] Request Request);
+    private sealed record Request([property: JsonRequired] string Operation, [property: JsonRequired] JsonElement Payload);
+    private sealed record Response(string Type, Guid Id, bool Ok, object? Data, string? Error);
+}

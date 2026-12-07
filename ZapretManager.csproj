@@ -16,6 +16,8 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);Preview\**</DefaultItemExcludes>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\zapret-manager.ico</ApplicationIcon>
+    <DesktopFrontendDirectory>$(MSBuildProjectDirectory)\obj\desktop\$(Configuration)\$(RuntimeIdentifier)-bundle</DesktopFrontendDirectory>
+    <DesktopFrontendFiles>$(DesktopFrontendDirectory)\index.html;$(DesktopFrontendDirectory)\main.js;$(DesktopFrontendDirectory)\main.css;$(DesktopFrontendDirectory)\favicon.ico</DesktopFrontendFiles>
   </PropertyGroup>
 
   <ItemGroup>
@@ -39,8 +41,26 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.5" />
   </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(DesktopFrontendFiles)">
+      <LogicalName>DesktopAssets.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Preview\FrameFlow-LICENSE.txt" LogicalName="DesktopAssets.FrameFlow-LICENSE.txt" />
+    <DesktopFrontendInput Include="Preview\web\src\**\*;Preview\web\build.mjs;Preview\web\index.html;Preview\web\package-lock.json;Assets\zapret-manager.ico" />
+  </ItemGroup>
+
+  <Target Name="BuildDesktopFrontend" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(MSBuildProjectFile)' == 'ZapretManager.csproj'"
+          Inputs="@(DesktopFrontendInput)"
+          Outputs="$(DesktopFrontendFiles)">
+    <Exec Command="npm ci --no-audit --no-fund" WorkingDirectory="$(MSBuildProjectDirectory)\Preview\web"
+          Condition="!Exists('$(MSBuildProjectDirectory)\Preview\web\node_modules\esbuild\package.json')" />
+    <Exec Command="npm run build -- --desktop --output-dir=&quot;$(DesktopFrontendDirectory)&quot;" WorkingDirectory="$(MSBuildProjectDirectory)\Preview\web" />
+  </Target>
 
 </Project>
 

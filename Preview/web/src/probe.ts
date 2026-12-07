@@ -42,10 +42,11 @@ export function targetsMatch(first: string[], second: string[]) {
 }
 
 function isSuccess(status: StandardStatus) {
-  return status === 'OK' || status === 'DNS_FALLBACK';
+  return status === 'OK';
 }
 
 export function standardSummary(result?: CheckResult) {
+  if (result?.metrics) return result.metrics;
   if (!result?.standard?.length) return null;
   const passed = result.standard.filter(target => {
     const checks = Object.values(target.checks).filter(check => check && check.status !== 'SKIPPED');
@@ -53,7 +54,7 @@ export function standardSummary(result?: CheckResult) {
   }).length;
   const times = result.standard.flatMap(target => {
     const http = target.checks.http;
-    return http && isSuccess(http.status) && http.timeMs !== undefined ? [http.timeMs] : [];
+    return http && isSuccess(http.status) && http.timeMs != null ? [http.timeMs] : [];
   });
   const latency = times.length ? Math.round(times.reduce((sum, time) => sum + time, 0) / times.length) : null;
   return { passed, total: result.standard.length, latency };
@@ -67,7 +68,10 @@ export function tcpSummary(result?: CheckResult) {
 }
 
 export function recommendedProfile(run: ProbeRun | undefined, profiles: ConfigProfile[], hidden: string[]) {
-  if (!run || run.status === 'running') return undefined;
+  if (!run || run.status !== 'complete') return undefined;
+  if (run.recommendedId !== undefined) {
+    return profiles.find(profile => profile.id === run.recommendedId && !hidden.includes(profile.id));
+  }
   return profiles.filter(profile => run.results[profile.id]?.status === 'success' && !hidden.includes(profile.id))
     .sort((a, b) => run.mode === 'tcp'
       ? (tcpSummary(run.results[b.id])?.OK ?? 0) - (tcpSummary(run.results[a.id])?.OK ?? 0)
@@ -85,7 +89,7 @@ export function standardColumns(results: NonNullable<CheckResult['standard']>) {
 
 export function standardValue(check: StandardTargetCell, key: StandardCheck) {
   if (!check) return missing;
-  if (key === 'ping' && check.status === 'OK' && check.timeMs !== undefined) return `${check.timeMs} мс`;
+  if (key === 'ping' && check.status === 'OK' && check.timeMs != null) return `${check.timeMs} мс`;
   if (check.status === 'SKIPPED') return 'Не выполнялось';
   return check.status;
 }

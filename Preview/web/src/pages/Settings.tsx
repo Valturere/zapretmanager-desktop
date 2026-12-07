@@ -10,7 +10,7 @@ import { FormActions } from './form-parts';
 export function about(workspace: Workspace) {
   workspace.dialog({
     title: 'О ZapretManager',
-    description: 'ZapretManager 2.0 Preview · интерактивный прототип интерфейса.',
+    description: workspace.preview ? 'ZapretManager 2.0 Preview · интерактивный прототип интерфейса.' : undefined,
     body: close => <>
       <div className="dialog-content about-content"><div className="service-icon"><Zap size={22} aria-hidden /></div>
         <div><strong>ZapretManager</strong><p className="muted">React · TypeScript · WebView2 · .NET 10</p></div></div>
@@ -49,7 +49,7 @@ export function Settings() {
         ]} onChange={changeTheme} />
       </Setting>
     </Section>
-    <Section title="Запуск и окно" hint="Демонстрационные настройки Windows и системного трея.">
+    <Section title="Запуск и окно" hint={ctx.preview ? 'Демонстрационные настройки Windows и системного трея.' : undefined}>
       {behavior.map(({ field, label, hint }) => <Setting key={field} label={label} hint={hint}>
         <Switch label={label} checked={draft[field]} onChange={value => set(field, value)} />
       </Setting>)}
@@ -59,14 +59,16 @@ export function Settings() {
         onChange={value => set('updates', value)} /></Setting>
       <Setting label="Интервал проверки"><Select label="Интервал проверки" value={draft.interval} disabled={!draft.updates}
         options={[
-          { value: '30m', label: 'Каждые 30 минут' }, { value: '1h', label: 'Каждый час' }, { value: '2h', label: 'Каждые 2 часа' },
-          { value: '6h', label: 'Каждые 6 часов' }, { value: '24h', label: 'Раз в день' }, { value: '7d', label: 'Раз в неделю' },
+          ...(ctx.preview ? [{ value: '30m', label: 'Каждые 30 минут' }] : []),
+          { value: '1h', label: 'Каждый час' }, { value: '2h', label: 'Каждые 2 часа' },
+          { value: '6h', label: 'Каждые 6 часов' }, { value: '12h', label: 'Каждые 12 часов' }, { value: '24h', label: 'Раз в день' },
+          ...(ctx.preview ? [{ value: '7d', label: 'Раз в неделю' }] : []),
         ]} onChange={value => set('interval', value)} /></Setting>
       <Setting label="Канал обновлений Zapret"><Select label="Канал обновлений Zapret" value={draft.channel}
         options={[{ value: 'stable', label: 'Стабильный' }, { value: 'preview', label: 'Предварительный' }]}
         onChange={value => set('channel', value as GeneralSettings['channel'])} /></Setting>
     </Section>
-    <Section title="Приложение" hint="ZapretManager 2.0 Preview">
+    <Section title="Приложение" hint={ctx.preview ? 'ZapretManager 2.0 Preview' : undefined}>
       <Setting label="Исходный код и лицензия"><div className="actions">
         <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
         <Button icon={ArrowUpRight} onClick={() => sendToHost({ type: 'openLink', id: 'license' })}>Лицензия</Button>

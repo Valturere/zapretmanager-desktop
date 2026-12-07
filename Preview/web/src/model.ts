@@ -25,7 +25,7 @@ export type LaunchFailure = 'not-started' | 'exited' | 'timeout';
 
 export interface StandardTargetResult {
   target: string;
-  checks: Partial<Record<StandardCheck, { status: StandardStatus; timeMs?: number }>>;
+  checks: Partial<Record<StandardCheck, { status: StandardStatus; timeMs?: number | null }>>;
 }
 
 export interface TcpProtocolResult {
@@ -41,6 +41,8 @@ export interface TcpProtocolResult {
 export interface CheckResult {
   status: ResultStatus;
   launchFailure?: LaunchFailure;
+  errorMessage?: string | null;
+  metrics?: { passed: number; total: number; latency: number | null } | null;
   standard?: StandardTargetResult[];
   tcp?: TcpProtocolResult[];
 }
@@ -54,7 +56,8 @@ export interface ProbeRun {
   endedAt?: string;
   results: Record<string, CheckResult>;
   done: number;
-  status: 'running' | 'complete' | 'cancelled';
+  status: 'running' | 'complete' | 'cancelled' | 'failed';
+  recommendedId?: string | null;
   auto: boolean;
 }
 
@@ -86,7 +89,8 @@ export interface ZapretRelease {
   prerelease: boolean;
   archive: { name: string } | null;
   compatibility: { supported: true } | { supported: false; reason: string };
-  engine: ZapretEngine;
+  engine: ZapretEngine | null;
+  installedOrder?: number | null;
 }
 
 export interface ZapretInstallation {
@@ -112,7 +116,9 @@ export interface TelegramSettings {
   autostart: boolean;
   cloudflare: boolean;
   domains: string;
+  domainsEnabled?: boolean;
   worker: string;
+  workerEnabled?: boolean;
   http2: boolean;
   noSecure: boolean;
   verbose: boolean;
@@ -163,6 +169,7 @@ export interface Snapshot {
   network: NetworkSettings;
   general: GeneralSettings;
   lists: Record<ListId, string>;
+  fakeCandidates?: string[];
   runs: Partial<Record<Mode, ProbeRun>>;
   diagnostic: { busy: boolean; done: number; checks: DiagnosticCheck[] };
   activity: { text: string; time: string; tone: Tone }[];

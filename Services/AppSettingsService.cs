@@ -12,13 +12,13 @@ public sealed class AppSettingsService
 
     private readonly string _settingsPath;
 
-    public AppSettingsService()
+    public AppSettingsService() : this(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZapretManager"))
     {
-        var directory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ZapretManager");
+    }
 
-        Directory.CreateDirectory(directory);
+    internal AppSettingsService(string directory)
+    {
         _settingsPath = Path.Combine(directory, "settings.json");
     }
 
@@ -41,6 +41,29 @@ public sealed class AppSettingsService
 
     public void Save(AppSettings settings)
     {
-        File.WriteAllText(_settingsPath, JsonSerializer.Serialize(settings, JsonOptions));
+        AtomicFile.Write(_settingsPath, JsonSerializer.SerializeToUtf8Bytes(settings, JsonOptions));
+    }
+
+    internal AppSettings LoadForMigration()
+    {
+        return File.Exists(_settingsPath)
+            ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllBytes(_settingsPath), JsonOptions)
+                ?? throw new InvalidDataException("Файл настроек пуст.")
+            : new AppSettings();
+    }
+
+    internal void SaveMigrated(AppSettings settings)
+    {
+        var backup = _settingsPath + ".v1.1.0.bak";
+        if (File.Exists(_settingsPath))
+        {
+            var previous = LoadForMigration();
+            if (previous.SchemaVersion < 2 && !File.Exists(backup))
+            {
+                File.Copy(_settingsPath, backup);
+            }
+        }
+        settings.SchemaVersion = 2;
+        Save(settings);
     }
 }

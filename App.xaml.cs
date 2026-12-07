@@ -1,5 +1,6 @@
 using System.Windows;
 using ZapretManager.Services;
+using ZapretManager.Desktop;
 using ZapretManager.ViewModels;
 using System.Text;
 using System.Threading;
@@ -69,6 +70,16 @@ public partial class App : System.Windows.Application
         try
         {
             var startHidden = e.Args.Any(arg => string.Equals(arg, "--start-hidden", StringComparison.OrdinalIgnoreCase));
+            if (e.Args.Contains("--web-ui", StringComparer.OrdinalIgnoreCase))
+            {
+                const string settingsPrefix = "--settings-directory=";
+                var settingsArgument = e.Args.FirstOrDefault(arg => arg.StartsWith(settingsPrefix, StringComparison.OrdinalIgnoreCase));
+                var isolatedDirectory = settingsArgument is null ? null : Path.GetFullPath(settingsArgument[settingsPrefix.Length..]);
+                var desktop = new DesktopWindow(isolatedDirectory);
+                MainWindow = desktop;
+                if (!startHidden) desktop.BringToFront();
+                return;
+            }
             var viewModel = new MainViewModel();
 
             var window = new MainWindow(startHidden, viewModel.UseLightThemeEnabled)
@@ -129,6 +140,10 @@ public partial class App : System.Windows.Application
                 if (MainWindow is MainWindow mainWindow)
                 {
                     mainWindow.BringToFrontFromExternal();
+                }
+                else if (MainWindow is DesktopWindow desktop)
+                {
+                    desktop.BringToFront();
                 }
             }),
             null,

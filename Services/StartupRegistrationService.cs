@@ -24,7 +24,7 @@ public sealed class StartupRegistrationService
         return taskResult.ExitCode == 0;
     }
 
-    public void SetEnabled(bool enabled)
+    public void SetEnabled(bool enabled, bool useWebUi = false)
     {
         RemoveLegacyRunEntry();
 
@@ -40,7 +40,7 @@ public sealed class StartupRegistrationService
             throw new InvalidOperationException("Не удалось определить путь к текущему exe для автозапуска.");
         }
 
-        RegisterScheduledTask(executablePath);
+        RegisterScheduledTask(executablePath, useWebUi ? StartupArguments + " --web-ui" : StartupArguments);
     }
 
     public string BuildSetEnabledErrorMessage(Exception exception, bool enable)
@@ -71,7 +71,7 @@ public sealed class StartupRegistrationService
         key.DeleteValue(LegacyRunValueName, throwOnMissingValue: false);
     }
 
-    private static void RegisterScheduledTask(string executablePath)
+    private static void RegisterScheduledTask(string executablePath, string arguments)
     {
         var workingDirectory = Path.GetDirectoryName(executablePath);
         if (string.IsNullOrWhiteSpace(workingDirectory))
@@ -82,7 +82,7 @@ public sealed class StartupRegistrationService
         var taskName = EscapePowerShellLiteral(TaskName);
         var escapedExecutablePath = EscapePowerShellLiteral(executablePath);
         var escapedWorkingDirectory = EscapePowerShellLiteral(workingDirectory);
-        var escapedArguments = EscapePowerShellLiteral(StartupArguments);
+        var escapedArguments = EscapePowerShellLiteral(arguments);
         var escapedDescription = EscapePowerShellLiteral("Автозапуск ZapretManager при входе в Windows.");
 
         var script = $$"""

@@ -1,10 +1,15 @@
 using System.Collections.Generic;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using ZapretManager.Services;
 
 namespace ZapretManager.Models;
 
 public sealed class AppSettings
 {
+    public int SchemaVersion { get; set; } = 1;
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalSettings { get; set; }
     public string? LastInstallationPath { get; set; }
     public string? LastSelectedConfigPath { get; set; }
     public string? LastStartedConfigPath { get; set; }
@@ -19,6 +24,9 @@ public sealed class AppSettings
     public bool UseLightTheme { get; set; }
     public string ApplicationThemeMode { get; set; } = ApplicationThemeService.SystemMode;
     public string UpdateCheckIntervalValue { get; set; } = "2h";
+    public string ZapretUpdateChannel { get; set; } = "stable";
+    public string? ZapretStableNotificationWatermark { get; set; }
+    public string? ZapretPreviewNotificationWatermark { get; set; }
     public DateTime? LastAutomaticUpdateCheckUtc { get; set; }
     public bool AutoUpdateIpSetOnStartupEnabled { get; set; } = true;
     public string PreferredGameModeValue { get; set; } = "all";

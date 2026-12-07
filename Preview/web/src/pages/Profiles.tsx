@@ -37,8 +37,9 @@ export function Profiles() {
   const custom = state.lists.targets.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
   const rawTargets = targetSet === 'all' ? [...Object.values(targetPresets).flat(), ...custom]
     : targetSet === 'custom' ? custom : targetPresets[targetSet as keyof typeof targetPresets];
-  const targets = [...new Set(rawTargets)].filter(name => mode !== 'tcp' || !isPingOnly(name));
-  const matchingRun = run && targetsMatch(run.targets, targets) ? run : undefined;
+  const targets = ctx.preview ? [...new Set(rawTargets)].filter(name => mode !== 'tcp' || !isPingOnly(name)) : [];
+  const matchingRun = run && (!ctx.preview || targetsMatch(run.targets, targets)) ? run : undefined;
+  const targetsMissing = ctx.preview && !targets.length;
   const results = matchingRun?.results ?? {};
   const rows = visible.filter(profile => profile.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).sort((a, b) => {
     const { field, reverse } = sort;
@@ -110,13 +111,13 @@ export function Profiles() {
     </PageHeader>
     <div className="config-controls">
       <Segmented label="Режим проверки" items={modes} value={mode} onChange={value => setMode(value as Mode)} />
-      <Select label="Цели проверки" value={targetSet} options={sets} onChange={setTargetSet} />
+      {ctx.preview && <Select label="Цели проверки" value={targetSet} options={sets} onChange={setTargetSet} />}
       <div className="actions probe-actions">
         <Button aria-label="Проверить выбранные" title="Проверить выбранные" className="probe-selected"
-          disabled={!selected.length || !!progress || !!state.operation || !targets.length} onClick={() => start(false)}>
+          disabled={!selected.length || !!progress || !!state.operation || targetsMissing} onClick={() => start(false)}>
           Проверить<span aria-hidden>выбранные</span>
         </Button>
-        <Button kind="primary" icon={Play} disabled={!installed || !visible.length || !!progress || !!state.operation || !targets.length}
+        <Button kind="primary" icon={Play} disabled={!installed || !visible.length || !!progress || !!state.operation || targetsMissing}
           onClick={() => start(true)}>Проверить все</Button>
       </div>
     </div>
@@ -138,7 +139,7 @@ export function Profiles() {
             { value: 'choose', label: 'Выбрать профиль', disabled: !single },
             { value: 'hide', label: 'Скрыть выбранные', disabled: !selected.length || !!progress },
             { value: 'hidden', label: `Скрытые профили (${state.hidden.length})` },
-            { value: 'edit', label: 'Редактировать цели' },
+            { value: 'edit', label: 'Редактировать цели', disabled: !installed },
           ]} onChange={profileAction} />
         </div>
       </div>

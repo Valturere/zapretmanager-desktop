@@ -1,6 +1,6 @@
 import { Copy } from 'lucide-react';
 import { createContext, useContext, useLayoutEffect, useState } from 'react';
-import type { BackendRequest, PreviewAdapter } from './contract';
+import type { BackendRequest, WorkspaceAdapter } from './contract';
 import type { Page, Snapshot, Tone } from './model';
 import type { DialogSpec } from './ui/Dialog';
 import { Button } from './ui/primitives';
@@ -8,9 +8,12 @@ import { ScrollArea } from './ui/ScrollArea';
 
 export interface Workspace {
   state: Snapshot;
+  preview: boolean;
   navigate: (page: Page) => void;
   dispatch: (request: BackendRequest) => void;
-  loadZapretReleases: PreviewAdapter['loadZapretReleases'];
+  loadZapretReleases: WorkspaceAdapter['loadZapretReleases'];
+  readList?: WorkspaceAdapter['readList'];
+  writeList?: WorkspaceAdapter['writeList'];
   dialog: (spec: DialogSpec) => void;
   notify: (text: string, tone?: Tone) => void;
   registerDirty: (dirty: boolean) => void;
@@ -60,7 +63,7 @@ export function confirm(workspace: Workspace, title: string, description: string
 
 export function openReport(workspace: Workspace, title: string, text: string) {
   workspace.dialog({
-    title, wide: true, description: 'Отчёт собран из демонстрационных данных.',
+    title, wide: true,
     body: close => <>
       <ScrollArea label={title} className="report-scroll"><pre>{text}</pre></ScrollArea>
       <footer className="dialog-actions">
@@ -73,6 +76,6 @@ export function openReport(workspace: Workspace, title: string, text: string) {
 
 export function installService(workspace: Workspace, profile: string) {
   confirm(workspace, 'Установить службу Windows?',
-    'В демонстрации выбранный профиль запустится в режиме службы и будет готов к автозапуску.',
+    'Выбранный профиль запустится в режиме службы и будет готов к автозапуску.',
     'Установить службу', () => workspace.dispatch({ operation: 'setService', payload: { enabled: true, profile } }));
 }

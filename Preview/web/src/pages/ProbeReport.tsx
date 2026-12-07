@@ -37,7 +37,7 @@ function getStats(run: ProbeRun, profiles: ConfigProfile[]) {
 
 function reportText(run: ProbeRun, profiles: ConfigProfile[], recommendation?: ConfigProfile) {
   return [
-    'ZapretManager · демонстрационный отчёт', modeLabels[run.mode], `Zapret ${run.version}`,
+    'ZapretManager · отчёт проверки', modeLabels[run.mode], `Zapret ${run.version}`,
     `Начало: ${timestamp.format(new Date(run.startedAt))}`,
     ...(run.endedAt ? [`Завершение: ${timestamp.format(new Date(run.endedAt))}`] : []),
     `Цели: ${run.targets.join(', ')}`,
@@ -46,7 +46,7 @@ function reportText(run: ProbeRun, profiles: ConfigProfile[], recommendation?: C
     ...profiles.flatMap(profile => {
       const result = run.results[profile.id];
       return [profile.name, resultLabels[result?.status ?? 'pending'],
-        ...(result?.launchFailure ? [launchMessages[result.launchFailure]] : []), toTsv(detailRows(result)), ''];
+        ...(result?.launchFailure ? [result.errorMessage || launchMessages[result.launchFailure]] : []), toTsv(detailRows(result)), ''];
     }),
   ].join('\n');
 }
@@ -68,7 +68,7 @@ function ProbeReport({ initial, initialProfile, close }: {
   const detailExport = detailRows(result);
   if (!detailExport.length && selected && result) {
     detailExport.push(['Профиль', 'Результат', 'Подробности'], [selected.name, resultLabels[result.status],
-      result.launchFailure ? launchMessages[result.launchFailure] : '—']);
+      result.launchFailure ? result.errorMessage || launchMessages[result.launchFailure] : '—']);
   }
   const recommended = recommendedProfile(run, profiles, ctx.state.hidden);
   const visible = run ? profiles.filter(profile => !problems || ['partial', 'blocked', 'error', 'unsupported'].includes(run.results[profile.id]?.status ?? ''))

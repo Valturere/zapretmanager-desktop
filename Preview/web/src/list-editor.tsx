@@ -6,21 +6,31 @@ import { Button } from './ui/primitives';
 import { TextLines } from './pages/form-parts';
 import type { Workspace } from './workspace';
 
-function ListEditor({ id, initial, close, save, setDismiss }: {
-  id: ListId; initial: string; close: () => void; save: (value: string) => void;
+function ListEditor({ id, initial, preview, close, save, setDismiss }: {
+  id: ListId; initial: string; preview: boolean; close: () => void; save: (value: string) => void | Promise<void>;
   setDismiss: (dismiss: () => boolean) => void;
 }) {
   const [value, setValue] = useState(initial);
   const [discard, setDiscard] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
   const count = value.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#')).length;
-  const defaults = id === 'targets' ? defaultTargets.join('\n') : id === 'ipset' ? defaultIpSet : undefined;
+  const defaults = !preview ? undefined : id === 'targets' ? defaultTargets.join('\n') : id === 'ipset' ? defaultIpSet : undefined;
+  async function submit() {
+    setSaving(true);
+    setError('');
+    try { await save(value); close(); }
+    catch (error) { setError(error instanceof Error ? error.message : 'Не удалось сохранить список.'); }
+    finally { setSaving(false); }
+  }
   useLayoutEffect(() => {
     setDismiss(() => {
+      if (saving) return false;
       if (value === initial) return true;
       setDiscard(true);
       return false;
     });
-  }, [value, initial, setDismiss]);
+  }, [value, initial, saving, setDismiss]);
   return <>
     <div className="editor-body">
       <TextLines className="list-editor-scroll" label={listNames[id]} value={value}
@@ -30,24 +40,31 @@ function ListEditor({ id, initial, close, save, setDismiss }: {
         {defaults !== undefined && <Button kind="quiet" icon={RotateCcw} onClick={() => setValue(defaults)}>Стандартный список</Button>}
       </div>
       {discard && <p className="field-error" role="status">Изменения списка будут потеряны.</p>}
+      {error && <p className="field-error" role="status">{error}</p>}
     </div>
     <footer className="dialog-actions">
-      <Button onClick={() => value === initial ? close() : setDiscard(true)}>Отмена</Button>
+      <Button disabled={saving} onClick={() => value === initial ? close() : setDiscard(true)}>Отмена</Button>
       {discard ? <Button kind="danger" onClick={close}>Не сохранять</Button>
-        : <Button kind="primary" disabled={value === initial || id === 'targets' && !count}
-          onClick={() => { save(value); close(); }}>Сохранить</Button>}
+        : <Button kind="primary" busy={saving} disabled={saving || value === initial || id === 'targets' && !count}
+          onClick={() => void submit()}>Сохранить</Button>}
     </footer>
   </>;
 }
 
-export function editList(workspace: Workspace, id: ListId) {
+export async function editList(workspace: Workspace, id: ListId) {
   let dismiss = () => true;
+  let initial: string;
+  try { initial = workspace.readList ? await workspace.readList(id) : workspace.state.lists[id]; }
+  catch (error) {
+    workspace.notify(error instanceof Error ? error.message : 'Не удалось открыть список.', 'error');
+    return;
+  }
   workspace.dialog({
     title: listNames[id], wide: true,
     dismiss: () => dismiss(),
-    description: id === 'hosts' ? 'Используется демонстрационная копия файла hosts.'
+    description: id === 'hosts' && workspace.preview ? 'Используется демонстрационная копия файла hosts.'
       : 'Одна запись на строку. Начните строку с # для комментария.',
-    body: close => <ListEditor id={id} initial={workspace.state.lists[id]} close={close} setDismiss={next => { dismiss = next; }}
-      save={value => workspace.dispatch({ operation: 'saveList', payload: { id, value } })} />,
+    body: close => <ListEditor id={id} initial={initial} preview={workspace.preview} close={close} setDismiss={next => { dismiss = next; }}
+      save={value => workspace.writeList ? workspace.writeList(id, value, initial) : workspace.dispatch({ operation: 'saveList', payload: { id, value } })} />,
   });
 }

@@ -34,6 +34,10 @@ export function isNewer(candidate: string, installed: string) {
   return (compareVersions(candidate, installed) ?? 0) > 0;
 }
 
+export function releaseOrder(release: ZapretRelease, installed: string) {
+  return release.installedOrder === undefined ? compareVersions(release.version, installed) : release.installedOrder;
+}
+
 export function latestCompatible(releases: ZapretRelease[], channel: UpdateChannel) {
   return releases.filter(release => release.archive && release.compatibility.supported &&
     (channel === 'preview' || !release.prerelease))
@@ -43,7 +47,8 @@ export function latestCompatible(releases: ZapretRelease[], channel: UpdateChann
 export function availableUpdates({ components }: Snapshot) {
   const { zapret } = components;
   const result = [];
-  if (zapret.installation && zapret.available && isNewer(zapret.available.version, zapret.installation.version)) {
+  if (zapret.installation && zapret.available?.compatibility.supported &&
+      (releaseOrder(zapret.available, zapret.installation.version) ?? 0) > 0) {
     result.push({ id: 'zapret' as const, version: zapret.available.version });
   }
   for (const id of ['telegram', 'manager'] as const) {

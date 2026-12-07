@@ -20,22 +20,23 @@ export function Diagnostics() {
   const { state, dispatch } = ctx;
   const diagnostic = state.diagnostic;
   const problem = launchProblem(state);
-  const needsLaunchCheck = state.zapret === 'error' && !diagnostic.checks.some(item => item.name === problem.name);
+  const needsLaunchCheck = ctx.preview && state.zapret === 'error' && !diagnostic.checks.some(item => item.name === problem.name);
   const visible = needsLaunchCheck && !diagnostic.busy ? [problem, ...diagnostic.checks] : diagnostic.checks;
   const warnings = visible.filter(check => check.tone !== 'ok');
   const passed = visible.filter(check => check.tone === 'ok');
   const errors = warnings.filter(check => check.tone === 'error').length;
-  const total = checks.length + (state.zapret === 'error' ? 1 : 0);
+  const total = ctx.preview ? checks.length + (state.zapret === 'error' ? 1 : 0) : visible.length;
 
   function report() {
-    openReport(ctx, 'Отчёт диагностики', ['ZapretManager · демонстрационная диагностика', '',
+    openReport(ctx, 'Отчёт диагностики', ['ZapretManager · диагностика', '',
       ...visible.flatMap(check => [`${check.tone === 'ok' ? 'OK' : check.tone === 'error' ? 'Ошибка' : 'Внимание'} · ${check.name}`,
         check.detail, ...(check.action ? [check.action] : []), ''])].join('\n'));
   }
 
   function maintenance(tool: 'hosts' | 'discord') {
     confirm(ctx, tool === 'hosts' ? 'Обновить файл hosts?' : 'Очистить кэш Discord?',
-      tool === 'hosts' ? 'Будет заменён демонстрационный файл hosts.' : 'Будет смоделирована очистка кэша Discord.',
+      tool === 'hosts' ? (ctx.preview ? 'Будет заменён демонстрационный файл hosts.' : 'Будет обновлён управляемый блок файла hosts.')
+        : (ctx.preview ? 'Будет смоделирована очистка кэша Discord.' : 'Будут удалены временные файлы кэша Discord.'),
       tool === 'hosts' ? 'Обновить hosts' : 'Очистить кэш', () => dispatch({ operation: 'maintenance', payload: { tool } }),
       tool === 'discord');
   }

@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from 'react';
 import { sendToHost } from '../contract';
 import type { ReleasePage } from '../contract';
 import type { ZapretInstallation, ZapretRelease } from '../model';
-import { compareVersions } from '../releases';
+import { releaseOrder } from '../releases';
 import { Button, Callout, Input, Switch } from '../ui/primitives';
 import { ScrollArea } from '../ui/ScrollArea';
 import type { Workspace } from '../workspace';
@@ -11,19 +11,19 @@ import type { Workspace } from '../workspace';
 const dates = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
 export function releaseActionLabel(release: ZapretRelease, current: ZapretInstallation | null) {
-  const order = current ? compareVersions(release.version, current.version) : undefined;
+  const order = current ? releaseOrder(release, current.version) : null;
   if (order === 0) return `Переустановить ${release.version}`;
-  if (order !== undefined && order > 0) return `Обновить до ${release.version}`;
+  if ((order ?? 0) > 0) return `Обновить до ${release.version}`;
   return `Установить ${release.version}`;
 }
 
 export function releaseNotes(release: ZapretRelease, current: ZapretInstallation | null) {
   if (!current) return [];
   const notes = [];
-  if ((compareVersions(release.version, current.version) ?? 0) < 0) {
+  if ((releaseOrder(release, current.version) ?? 0) < 0) {
     notes.push(`Понижение версии с ${current.version} до ${release.version}. Кнопка обновления останется доступна.`);
   }
-  if (release.engine.generation !== current.engine.generation) {
+  if (release.engine && release.engine.generation !== current.engine.generation) {
     notes.push(`Ядро сменится с ${current.engine.executable} на ${release.engine.executable}. Набор профилей может измениться.`);
     notes.push('Будет создана резервная копия текущей сборки. Её можно восстановить через «Откатить».');
   }
@@ -34,7 +34,7 @@ export function openReleasePicker(ctx: Workspace) {
   const current = ctx.state.components.zapret.installation;
   ctx.dialog({
     title: 'Выбрать версию Zapret', wide: true,
-    description: 'Демонстрационный каталог Flowseal.',
+    description: ctx.preview ? 'Демонстрационный каталог Flowseal.' : 'Опубликованные сборки Flowseal. Совместимость проверяется при распаковке.',
     body: close => <ReleasePicker ctx={ctx} current={current} close={close} />,
   });
 }

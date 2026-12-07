@@ -10,4 +10,4 @@ import './styles/reports.css';
 const resume = window.previewResume;
 delete window.previewResume;
 if (resume) mock.restore(resume.snapshot);
-createRoot(document.getElementById('root')!).render(<App initialPage={resume?.page} />);
+createRoot(document.getElementById('root')!).render(<App adapter={mock} initialPage={resume?.page} />);

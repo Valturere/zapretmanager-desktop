@@ -1,4 +1,4 @@
-import type { BackendRequest, ComponentAction, PreviewAdapter, ReleasePage, ReleaseQuery, ZapretAction } from './contract';
+import type { BackendRequest, ComponentAction, WorkspaceAdapter, ReleasePage, ReleaseQuery, ZapretAction } from './contract';
 import { checks, componentNames, defaultIpSet, defaultTargets, launchProblem, makeScenario, networkDefaults } from './demo';
 import { demoResult, isPingOnly, launchFailure } from './demo-probe';
 import { connectedBuilds, demoCatalog, demoInstallation } from './demo-releases';
@@ -7,7 +7,7 @@ import type { CatalogMode, CheckResult, ComponentId, DiagnosticCheck, ProbeRun, 
 import { activeProbe, recommendedProfile } from './probe';
 import { availableUpdates, isNewer, latestCompatible } from './releases';
 
-class MockAdapter implements PreviewAdapter {
+class MockAdapter implements WorkspaceAdapter {
   private state = restoreReleasePreferences(makeScenario('running'));
   private listeners = new Set<() => void>();
   private operationTimer?: number;
@@ -209,7 +209,7 @@ class MockAdapter implements PreviewAdapter {
     const action = request.action;
     const catalog = demoCatalog(this.state.catalogMode);
     const connected = request.action === 'attach' ? connectedBuilds.find(build =>
-      build.path.toLowerCase() === request.path.trim().replace(/[\\/]+$/, '').toLowerCase()) : undefined;
+      build.path.toLowerCase() === request.path?.trim().replace(/[\\/]+$/, '').toLowerCase()) : undefined;
     const release = request.action === 'manual' ? catalog.find(item => item.tag === request.tag)
       : action === 'attach' ? connected?.release
         : action === 'reinstall' ? catalog.find(item => item.version === current?.version) : zapret.available;
@@ -345,6 +345,7 @@ class MockAdapter implements PreviewAdapter {
         const labels = {
           hosts: 'Файл hosts обновлён', discord: 'Демонстрационный кэш Discord очищен',
           ipset: 'Список IPSet обновлён', restoreIpSet: 'Стандартный список IPSet восстановлен',
+          restoreFakes: 'Стандартные файлы восстановлены',
         };
         this.operation('Обслуживание', () => {
           if (request.payload.tool === 'ipset' || request.payload.tool === 'restoreIpSet') {

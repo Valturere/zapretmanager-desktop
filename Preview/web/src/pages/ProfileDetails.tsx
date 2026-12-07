@@ -15,7 +15,7 @@ export function ProfileDetails({ result }: { result?: CheckResult }) {
       {latency != null && <span className="mono">Отклик HTTP · {latency} мс</span>}
     </div>
     {result?.launchFailure && <Callout tone="error">
-      <strong>{launchMessages[result.launchFailure]}</strong>
+      <strong>{result.errorMessage || launchMessages[result.launchFailure]}</strong>
       <p>Причина не подтверждена. Проверьте конфликты служб, журнал защиты, карантин и целостность файлов из официального релиза.</p>
     </Callout>}
     {result?.standard && <table className="probe-data standard" aria-label="Доступность по целям">
