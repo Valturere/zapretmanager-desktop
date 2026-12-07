@@ -1,5 +1,5 @@
 import type {
-  ComponentId, GeneralSettings, LinkId, ListId, Mode, NetworkSettings, Scenario, Snapshot, TelegramSettings,
+  ComponentId, GeneralSettings, LinkId, ListId, Mode, NetworkSettings, Page, Scenario, Snapshot, TelegramSettings,
 } from './model';
 
 export type ComponentAction = 'install' | 'update' | 'reinstall' | 'rollback' | 'remove' | 'attach';
@@ -35,14 +35,21 @@ export interface PreviewAdapter {
   loadScenario(scenario: Scenario): void;
 }
 
+export interface PreviewResume {
+  page: Page;
+  snapshot: Snapshot;
+}
+
 type HostMessage =
   | { type: 'appearance'; theme: 'dark' | 'light' }
   | { type: 'ready' }
+  | { type: 'releaseResponse'; request: number; resume?: PreviewResume }
   | { type: 'openLink'; id: LinkId };
 
 declare global {
   interface Window {
-    chrome?: { webview?: Pick<EventTarget, 'addEventListener'> & { postMessage: (message: HostMessage) => void } };
+    chrome?: { webview?: Pick<EventTarget, 'addEventListener' | 'removeEventListener'> & { postMessage: (message: HostMessage) => void } };
+    previewResume?: PreviewResume;
   }
 }
 

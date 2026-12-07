@@ -1,5 +1,5 @@
 import { Copy } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useLayoutEffect, useState } from 'react';
 import type { BackendRequest } from './contract';
 import type { Page, Snapshot, Tone } from './model';
 import type { DialogSpec } from './ui/Dialog';
@@ -25,7 +25,7 @@ export function useDraft<T extends object>(saved: T, persist: (draft: T) => void
   const { registerDirty } = useWorkspace();
   const [draft, setDraft] = useState(saved);
   const dirty = Object.keys(saved).some(key => draft[key as keyof T] !== saved[key as keyof T]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     registerDirty(dirty);
     return () => registerDirty(false);
   }, [dirty, registerDirty]);

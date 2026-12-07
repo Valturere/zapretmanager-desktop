@@ -16,6 +16,10 @@ class MockAdapter implements PreviewAdapter {
   };
   getSnapshot = () => this.state;
 
+  restore(snapshot: Snapshot) {
+    this.set({ ...snapshot, notice: null });
+  }
+
   private set(patch: Partial<Snapshot>) {
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) listener();
@@ -262,4 +266,4 @@ export const resultLabels = {
   blocked: 'Недоступен', error: 'Ошибка запуска', cancelled: 'Отменён',
 };
 
-export const mock: PreviewAdapter = new MockAdapter();
+export const mock = new MockAdapter();

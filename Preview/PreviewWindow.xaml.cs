@@ -7,7 +7,9 @@ using System.Windows.Automation;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shell;
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace ZapretManager.UI.Preview;
 
@@ -32,6 +34,14 @@ public partial class PreviewWindow : Window
 
     private readonly Stopwatch startup = Stopwatch.StartNew();
     private readonly bool measure = Environment.GetCommandLineArgs().Contains("--measure");
+    private readonly DispatcherTimer releaseTimeout = new() { Interval = TimeSpan.FromSeconds(3) };
+    private WebView2? browser;
+    private string? savedPreview;
+    private Task browserExit = Task.CompletedTask;
+    private int generation;
+    private int releaseRequest;
+    private bool releasePending;
+    private bool lightTheme;
     private bool closed;
     private bool ready;
     private nint windowHandle;
@@ -51,7 +61,8 @@ public partial class PreviewWindow : Window
             }
             SetFrameColor(false);
         };
-        Loaded += InitializeBrowser;
+        Loaded += OpenInitialPreview;
+        releaseTimeout.Tick += (_, _) => EndReleaseRequest();
         StateChanged += (_, _) =>
         {
             bool maximized = WindowState == WindowState.Maximized;
@@ -61,13 +72,33 @@ public partial class PreviewWindow : Window
         Closed += (_, _) =>
         {
             closed = true;
-            Browser.Dispose();
+            releaseTimeout.Stop();
+            DisposeBrowser();
         };
     }
 
-    private async void InitializeBrowser(object sender, RoutedEventArgs e)
+    private async void OpenInitialPreview(object sender, RoutedEventArgs e)
     {
-        Loaded -= InitializeBrowser;
+        Loaded -= OpenInitialPreview;
+        await InitializeBrowserAsync();
+    }
+
+    private async void ReopenPreview(object sender, RoutedEventArgs e)
+    {
+        startup.Restart();
+        await InitializeBrowserAsync();
+    }
+
+    private async Task InitializeBrowserAsync()
+    {
+        if (closed || browser is not null) return;
+        generation++;
+        ready = false;
+        ReopenButton.Visibility = Visibility.Collapsed;
+        StartupMessage.Text = "Открываем предпросмотр…";
+        var view = new WebView2 { Visibility = Visibility.Hidden, DefaultBackgroundColor = BrowserBackground };
+        browser = view;
+        BrowserHost.Children.Add(view);
         try
         {
             string assets = Path.Combine(AppContext.BaseDirectory, "ui");
@@ -79,12 +110,14 @@ public partial class PreviewWindow : Window
             if (inspection is not null && ushort.TryParse(inspection.AsSpan(10), out ushort port) && port > 1024)
                 options.AdditionalBrowserArguments = $"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1";
 
+            await browserExit;
+            if (closed) return;
             var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: DataFolder, options: options);
             if (closed) return;
-            await Browser.EnsureCoreWebView2Async(environment);
+            await view.EnsureCoreWebView2Async(environment);
             if (closed) return;
 
-            var web = Browser.CoreWebView2;
+            var web = view.CoreWebView2;
             web.Settings.AreDevToolsEnabled = false;
             web.Settings.AreHostObjectsAllowed = false;
             web.Settings.AreDefaultContextMenusEnabled = false;
@@ -110,11 +143,18 @@ public partial class PreviewWindow : Window
             {
                 if (args.IsSuccess)
                 {
-                    Browser.Visibility = Visibility.Visible;
-                    StartupMessage.Visibility = Visibility.Collapsed;
+                    view.Visibility = Visibility.Visible;
+                    StartupPanel.Visibility = Visibility.Collapsed;
                 }
                 else if (!ready) ShowError("Не удалось открыть интерфейс предпросмотра.");
             };
+            if (savedPreview is not null)
+            {
+                string json = JsonSerializer.Serialize(savedPreview);
+                await web.AddScriptToExecuteOnDocumentCreatedAsync(
+                    $"if (location.href === '{Entry}') globalThis.previewResume = JSON.parse({json});");
+                if (closed) return;
+            }
             web.Navigate(Entry);
         }
         catch (WebView2RuntimeNotFoundException)
@@ -129,7 +169,7 @@ public partial class PreviewWindow : Window
 
     private void ReceiveMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
-        if (args.Source != Entry) return;
+        if (closed || args.Source != Entry || !ReferenceEquals(sender, browser?.CoreWebView2)) return;
         try
         {
             using var message = JsonDocument.Parse(args.WebMessageAsJson);
@@ -145,8 +185,26 @@ public partial class PreviewWindow : Window
                     break;
                 case "ready" when !ready:
                     ready = true;
+                    savedPreview = null;
+                    ReleaseItem.IsEnabled = true;
                     if (measure) File.WriteAllText(Path.Combine(DataFolder, "startup.json"),
-                        JsonSerializer.Serialize(new { pid = Environment.ProcessId, readyMs = startup.ElapsedMilliseconds }));
+                        JsonSerializer.Serialize(new { pid = Environment.ProcessId, generation, readyMs = startup.ElapsedMilliseconds }));
+                    break;
+                case "releaseResponse" when releasePending &&
+                                            data.TryGetProperty("request", out var request) &&
+                                            request.ValueKind == JsonValueKind.Number &&
+                                            request.TryGetInt32(out int requestId) && requestId == releaseRequest:
+                    EndReleaseRequest();
+                    if (data.TryGetProperty("resume", out var resume) && resume.ValueKind == JsonValueKind.Object)
+                    {
+                        string snapshot = resume.GetRawText();
+                        if (snapshot.Length <= 2_000_000)
+                        {
+                            savedPreview = snapshot;
+                            ReleaseItem.IsEnabled = false;
+                            Dispatcher.BeginInvoke(ReleaseBrowser);
+                        }
+                    }
                     break;
                 case "openLink" when data.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String &&
                                      Links.TryGetValue(id.GetString()!, out var url):
@@ -157,28 +215,88 @@ public partial class PreviewWindow : Window
         catch (JsonException) { }
         catch (System.ComponentModel.Win32Exception)
         {
-            Browser.CoreWebView2.PostWebMessageAsJson("""{"type":"linkError"}""");
+            browser?.CoreWebView2.PostWebMessageAsJson("""{"type":"linkError"}""");
         }
         catch (IOException) { }
     }
 
     private void ShowError(string message)
     {
-        Browser.Visibility = Visibility.Hidden;
+        DisposeBrowser();
         StartupMessage.Text = message;
-        StartupMessage.Visibility = Visibility.Visible;
+        StartupPanel.Visibility = Visibility.Visible;
+        ReopenButton.Visibility = Visibility.Visible;
     }
 
     private void SetTheme(bool light)
     {
+        lightTheme = light;
         Background = Brush(light ? "#F8F8F6" : "#171819");
         Foreground = Brush(light ? "#30312E" : "#DAD9D6");
         TitleBar.Background = Brush(light ? "#EFEEEA" : "#1C1D1F");
         TitleBar.BorderBrush = Brush(light ? "#DADAD5" : "#303133");
-        Browser.DefaultBackgroundColor = light
-            ? System.Drawing.Color.FromArgb(248, 248, 246)
-            : System.Drawing.Color.FromArgb(23, 24, 25);
+        PreviewActions.ContextMenu.Background = Brush(light ? "#FFFFFF" : "#202123");
+        PreviewActions.ContextMenu.Foreground = Foreground;
+        if (browser is not null) browser.DefaultBackgroundColor = BrowserBackground;
         SetFrameColor(light);
+    }
+
+    private System.Drawing.Color BrowserBackground => lightTheme
+        ? System.Drawing.Color.FromArgb(248, 248, 246)
+        : System.Drawing.Color.FromArgb(23, 24, 25);
+
+    private void OpenPreviewActions(object sender, RoutedEventArgs e)
+    {
+        PreviewActions.ContextMenu.PlacementTarget = PreviewActions;
+        PreviewActions.ContextMenu.IsOpen = true;
+    }
+
+    private void RequestRelease(object sender, RoutedEventArgs e)
+    {
+        if (!ready || releasePending || browser?.CoreWebView2 is not { } web) return;
+        releasePending = true;
+        releaseTimeout.Start();
+        web.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "prepareRelease", request = ++releaseRequest }));
+    }
+
+    private void EndReleaseRequest()
+    {
+        releaseTimeout.Stop();
+        releasePending = false;
+    }
+
+    private void ReleaseBrowser()
+    {
+        if (closed || browser?.CoreWebView2 is not { } web) return;
+        browserExit = WaitForBrowserExitAsync(web.Environment, web.BrowserProcessId);
+        DisposeBrowser();
+        ready = false;
+        StartupMessage.Text = "Интерфейс освобождён. Данные этого сеанса сохранены.";
+        StartupPanel.Visibility = Visibility.Visible;
+        ReopenButton.Visibility = Visibility.Visible;
+        ReopenButton.Focus();
+    }
+
+    private void DisposeBrowser()
+    {
+        if (browser is not { } view) return;
+        browser = null;
+        if (view.CoreWebView2 is { } web) web.WebMessageReceived -= ReceiveMessage;
+        BrowserHost.Children.Remove(view);
+        view.Dispose();
+    }
+
+    private static async Task WaitForBrowserExitAsync(CoreWebView2Environment environment, uint id)
+    {
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnExited(object? sender, CoreWebView2BrowserProcessExitedEventArgs args)
+        {
+            if (args.BrowserProcessId == id) exited.TrySetResult();
+        }
+        environment.BrowserProcessExited += OnExited;
+        try { await exited.Task.WaitAsync(TimeSpan.FromSeconds(2)); }
+        catch (TimeoutException) { }
+        finally { environment.BrowserProcessExited -= OnExited; }
     }
 
     private void SetFrameColor(bool light)

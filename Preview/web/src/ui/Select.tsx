@@ -16,6 +16,7 @@ export function Select({ label, value, options, onChange, disabled, className = 
   const option = useRef<HTMLDivElement>(null);
   const fromKeyboard = useRef(false);
   const [expanded, setExpanded] = useState(false);
+  const [present, setPresent] = useState(false);
   const [active, setActive] = useState(-1);
   const [placement, setPlacement] = useState({ left: 0, top: 0, width: 0, height: 0, above: false });
   const [portal, setPortal] = useState<HTMLElement | null>(null);
@@ -25,6 +26,20 @@ export function Select({ label, value, options, onChange, disabled, className = 
   useEffect(() => {
     setPortal(trigger.current?.closest('dialog') ?? document.getElementById('overlay'));
   }, []);
+
+  useLayoutEffect(() => {
+    if (open || !present) return;
+    let cancelled = false;
+    const frame = requestAnimationFrame(() => {
+      const animations = popup.current?.getAnimations() ?? [];
+      void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
+        if (!cancelled) setPresent(false);
+      });
+    });
+    return () => { cancelled = true; cancelAnimationFrame(frame); };
+  }, [open, present]);
+
+  useEffect(() => { if (disabled) setExpanded(false); }, [disabled]);
 
   function close(restore = true) {
     setExpanded(false);
@@ -48,6 +63,7 @@ export function Select({ label, value, options, onChange, disabled, className = 
   function reveal(index = options[selected]?.disabled || selected < 0 ? move(-1, 1) : selected) {
     fromKeyboard.current = true;
     setActive(index);
+    setPresent(true);
     setExpanded(true);
   }
 
@@ -137,8 +153,8 @@ export function Select({ label, value, options, onChange, disabled, className = 
       onKeyDown={keys} onClick={() => open ? close() : reveal()}>
       <span>{options[selected]?.label ?? value}</span><ChevronDown size={14} aria-hidden />
     </button>
-    {portal && (open || placement.height > 0) && createPortal(<div ref={popup} className="select-popup" role="listbox"
-      id={id} aria-label={label} aria-hidden={!open} data-open={open} data-above={placement.above}
+    {portal && present && createPortal(<div ref={popup} className="select-popup" role="listbox"
+      id={id} aria-label={label} aria-hidden={!open} inert={!open} data-open={open} data-above={placement.above}
       style={{ left: placement.left, top: placement.top, width: placement.width, height: placement.height }}>
       <ScrollArea label={label} tabIndex={-1}>
         {options.map((item, index) => <div key={item.value} id={id + '-' + index}

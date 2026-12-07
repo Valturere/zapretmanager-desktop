@@ -61,7 +61,7 @@ export function Telegram() {
           </> : <Button icon={Play} kind="primary" disabled={operation} onClick={() => proxyAction('start')}>Запустить</Button>}
       </div>
     </div>
-    <Section title="Подключение" hint="Адрес, порт и данные для добавления прокси в Telegram.">
+    <Section title="Подключение">
       <Setting label="Быстрая настройка" hint="Заполняет форму демонстрационными значениями.">
         <Button icon={WandSparkles} onClick={() => setDraft({ ...telegramDefaults })}>Автонастройка</Button>
       </Setting>
@@ -78,7 +78,7 @@ export function Telegram() {
           <IconButton icon={RotateCw} label="Сгенерировать Secret" onClick={generate} />
         </div>
       </Setting>
-      <Setting label="DC → IP" hint="Соответствие датацентров и адресов.">
+      <Setting label="DC → IP" hint="По одной паре «номер датацентра → IP» на строку.">
         <TextLines label="DC → IP" value={draft.datacenters} onChange={value => set('datacenters', value)} />
       </Setting>
       <Setting label="Автозапуск прокси" hint="Запускать TG WS Proxy вместе с ZapretManager.">
@@ -91,7 +91,7 @@ export function Telegram() {
         </div>
       </Setting>
     </Section>
-    <Section title="Cloudflare" hint="Маршруты через прокси и Worker.">
+    <Section title="Cloudflare">
       <Setting label="Cloudflare Proxy"><Switch label="Cloudflare Proxy" checked={draft.cloudflare} onChange={value => set('cloudflare', value)} /></Setting>
       <Setting label="Пользовательские домены" hint="По одному домену в строке. Пустое поле использует встроенный список.">
         <TextLines label="Пользовательские домены Cloudflare" value={draft.domains} placeholder="proxy.example.test" disabled={!draft.cloudflare}
@@ -112,7 +112,7 @@ export function Telegram() {
           payload: { domains: [...draft.domains.split(/[,\n]+/), draft.worker].map(value => value.trim()).filter(Boolean) } })}>Проверить</Button>
       </div></Setting>
     </Section>
-    <Section title="Дополнительные параметры" hint="Логирование, буферы и тестовые датацентры." collapsible>
+    <Section title="Дополнительные параметры" collapsible>
       <Setting label="Подробное логирование"><Switch label="Подробное логирование" checked={draft.verbose} onChange={value => set('verbose', value)} /></Setting>
       <Setting label="Размер буфера, КиБ"><Input label="Размер буфера" inputMode="numeric" value={draft.buffer} error={bufferError}
         onChange={event => set('buffer', event.target.value)} /></Setting>

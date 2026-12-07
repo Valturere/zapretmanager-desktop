@@ -119,7 +119,10 @@ export function Profiles() {
       <Segmented label="Режим проверки" items={modes} value={mode} onChange={value => setMode(value as Mode)} />
       <Select label="Цели проверки" value={targetSet} options={sets} onChange={setTargetSet} />
       <div className="actions probe-actions">
-        <Button disabled={!compatible.length || busy || !!state.operation || !targets.length} onClick={() => start(false)}>Проверить выбранные</Button>
+        <Button aria-label="Проверить выбранные" title="Проверить выбранные" className="probe-selected"
+          disabled={!compatible.length || busy || !!state.operation || !targets.length} onClick={() => start(false)}>
+          Проверить<span aria-hidden>выбранные</span>
+        </Button>
         <Button kind="primary" icon={Play} disabled={!installed || !visible.some(profile => profile.family === family) || busy || !!state.operation || !targets.length}
           onClick={() => start(true)}>Проверить все</Button>
       </div>

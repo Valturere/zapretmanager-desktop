@@ -1,17 +1,29 @@
 import { Check } from 'lucide-react';
+import { useLayoutEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from '../ui/primitives';
 import { ScrollArea } from '../ui/ScrollArea';
 
 export function FormActions({ label, dirty, invalid, save, reset }: {
   label: string; dirty: boolean; invalid?: boolean; save: () => void; reset: () => void;
 }) {
-  return <div className="form-actions">
-    <span role="status">{invalid ? 'Проверьте выделенные поля' : dirty ? 'Есть несохранённые изменения' : 'Изменения сохранены'}</span>
-    <div className="actions">
-      <Button disabled={!dirty} onClick={reset}>Отмена</Button>
-      <Button kind="primary" icon={Check} aria-label={label} disabled={!dirty || invalid} onClick={save}>Сохранить</Button>
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => { setHost(document.getElementById('form-footer')); }, []);
+  if (!host) return null;
+
+  return createPortal(<div className="form-actions" data-dirty={dirty} inert={!dirty}>
+    <div className="form-actions-inner">
+      <div className="form-actions-content">
+        <span role="status" data-tone={invalid ? 'error' : undefined}>
+          {dirty && (invalid ? 'Проверьте выделенные поля' : 'Есть несохранённые изменения')}
+        </span>
+        <div className="actions">
+          <Button disabled={!dirty} onClick={reset}>Отмена</Button>
+          <Button kind="primary" icon={Check} aria-label={label} disabled={!dirty || invalid} onClick={save}>Сохранить</Button>
+        </div>
+      </div>
     </div>
-  </div>;
+  </div>, host);
 }
 
 export function integerError(value: string, min: number, max: number) {

@@ -56,7 +56,7 @@ export function Network() {
 
   return <div className="page settings-page">
     <PageHeader title="Сеть" description="DNS, фильтрация трафика и списки исключений." />
-    <Section title="DNS" hint="Профиль разрешения имён и шифрование запросов.">
+    <Section title="DNS">
       <Setting label="DNS-профиль"><Select label="DNS-профиль" value={draft.dns} options={dns} onChange={value => set('dns', value)} /></Setting>
       {custom && <div className="field-pair">
         <Setting label="Основной DNS"><Input label="Основной DNS" value={draft.primary} error={primaryError}
@@ -70,7 +70,7 @@ export function Network() {
       {custom && draft.doh && <Setting label="DoH URL"><Input label="DoH URL" value={draft.dohUrl} error={dohError || dohSchemeError}
         placeholder="https://dns.example.test/dns-query" onChange={event => set('dohUrl', event.target.value)} /></Setting>}
     </Section>
-    <Section title="IPSet" hint="Режим применения списка IP-адресов.">
+    <Section title="IPSet" hint="Ограничивает применение фильтра списком IP-адресов.">
       <Setting label="Режим фильтрации"><Select label="Режим фильтрации IPSet" value={draft.ipset}
         options={[{ value: 'loaded', label: 'Использовать список' }, { value: 'all', label: 'Все адреса' }, { value: 'off', label: 'Выключен' }]}
         onChange={value => set('ipset', value)} /></Setting>
@@ -89,7 +89,7 @@ export function Network() {
           () => dispatch({ operation: 'maintenance', payload: { tool: 'restoreIpSet' } }), true)}>Восстановить IPSet</Button>
       </Setting>
     </Section>
-    <Section title="Игровой режим" hint="Протоколы и диапазоны портов GameFilter.">
+    <Section title="Игровой режим" hint="GameFilter применяется к выбранным протоколам и диапазонам портов.">
       <Setting label="Режим GameFilter"><Select label="Режим GameFilter" value={draft.game} options={games} onChange={value => set('game', value)} /></Setting>
       {(tcp || udp) && <div className="field-pair">
         {tcp && <Setting label="TCP-порты"><Input label="TCP-порты" value={draft.tcpPorts} error={tcpError} onChange={event => set('tcpPorts', event.target.value)} /></Setting>}

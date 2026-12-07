@@ -63,7 +63,7 @@ export function Overview() {
       </div>
       {installed && <div className="profile-summary">
         <span>Выбранный профиль</span>
-        <strong className="mono" title={current.name}>{current.name}</strong>
+        <strong title={current.name}>{current.name}</strong>
         <small>{current.family === '2' ? 'winws2.exe · Lua' : 'winws.exe · BAT'}</small>
         <Button kind="quiet" icon={ArrowRight} onClick={() => navigate('profiles')}>Открыть конфиг</Button>
       </div>}

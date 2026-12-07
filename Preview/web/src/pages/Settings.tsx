@@ -42,7 +42,7 @@ export function Settings() {
     <PageHeader title="Настройки" description="Оформление, поведение окна и параметры обновлений.">
       <Button icon={CircleHelp} onClick={() => about(ctx)}>О программе</Button>
     </PageHeader>
-    <Section title="Оформление" hint="Тема окна и элементов управления.">
+    <Section title="Оформление">
       <Setting label="Тема" hint="Применяется сразу.">
         <Select label="Тема" value={draft.theme} options={[
           { value: 'system', label: 'Как в системе' }, { value: 'dark', label: 'Тёмная' }, { value: 'light', label: 'Светлая' },
@@ -54,7 +54,7 @@ export function Settings() {
         <Switch label={label} checked={draft[field]} onChange={value => set(field, value)} />
       </Setting>)}
     </Section>
-    <Section title="Обновления" hint="Выберите частоту проверок и канал Zapret.">
+    <Section title="Обновления">
       <Setting label="Автоматически проверять обновления"><Switch label="Автоматически проверять обновления" checked={draft.updates}
         onChange={value => set('updates', value)} /></Setting>
       <Setting label="Интервал проверки"><Select label="Интервал проверки" value={draft.interval} disabled={!draft.updates}

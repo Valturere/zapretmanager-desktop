@@ -47,7 +47,9 @@ export function ProfileTable({ rows, results, selection, selected, running, mode
             aria-pressed={isSelected} onClick={event => { event.stopPropagation(); onSelect(profile.id, event); }}>
             <FileCode2 size={16} aria-hidden />
             <span className="profile-name">{profile.name}<small>{profile.family === '2' ? 'Lua' : 'BAT'}</small></span>
-            {active && <span className="active-tag">{running ? 'Активный' : 'Выбран'}</span>}
+            {active && <span className="active-tag" title={running ? 'Активный профиль' : 'Выбранный профиль'}>
+              {running ? 'Активный' : 'Выбран'}
+            </span>}
           </button></th>
           <td><Status tone={resultTones[status]}>{resultLabels[status]}</Status></td>
           <td className="mono metric">{mode === 'tcp' ? tcp ? [tcp.OK, tcp.Blocked, tcp.Fail, tcp.Unsupported].join(' / ') : '—'

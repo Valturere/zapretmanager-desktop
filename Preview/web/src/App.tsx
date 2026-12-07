@@ -1,8 +1,7 @@
 import {
-  Activity, Box, ChevronRight, CircleCheck, CircleHelp, FlaskConical, Gauge, Globe2, ListFilter, Send,
-  Settings2, Shield, X, Zap,
+  Activity, Box, CircleHelp, FlaskConical, Gauge, Globe2, ListFilter, Send, Settings2, Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { sendToHost } from './contract';
 import { mock } from './mock';
 import type { Page, Scenario, Tone } from './model';
@@ -37,20 +36,23 @@ const scenarios: { value: Scenario; label: string }[] = [
   { value: 'busy', label: 'Выполняется проверка' },
 ];
 
-export function App() {
+export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
   const state = useSyncExternalStore(mock.subscribe, mock.getSnapshot);
-  const [page, setPage] = useState<Page>('overview');
+  const [page, setPage] = useState<Page>(initialPage);
   const [sheet, setSheet] = useState<DialogSpec | null>(null);
   const [reset, setReset] = useState(0);
   const [notice, setNotice] = useState<{ text: string; tone: Tone } | null>(null);
   const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches);
   const dirty = useRef(false);
+  const currentPage = useRef(page);
   const registerDirty = useCallback((value: boolean) => { dirty.current = value; }, []);
   const firstRender = useRef(true);
   const active = navigation.find(item => item.id === page)!;
   const Screen = active.screen;
   const theme = state.general.theme === 'system' ? systemLight ? 'light' : 'dark' : state.general.theme;
   const activeIssue = state.zapret === 'error';
+
+  useLayoutEffect(() => { currentPage.current = page; }, [page]);
 
   useEffect(() => {
     const query = matchMedia('(prefers-color-scheme: light)');
@@ -65,11 +67,31 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    const ready = requestAnimationFrame(() => requestAnimationFrame(() => sendToHost({ type: 'ready' })));
-    window.chrome?.webview?.addEventListener('message', (event: Event) => {
-      if ((event as MessageEvent).data?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
+    let paint = requestAnimationFrame(() => {
+      paint = requestAnimationFrame(() => sendToHost({ type: 'ready' }));
     });
-    return () => cancelAnimationFrame(ready);
+    const host = window.chrome?.webview;
+    function receive(event: Event) {
+      const message = (event as MessageEvent).data;
+      if (message?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
+      if (message?.type !== 'prepareRelease' || !Number.isInteger(message.request)) return;
+      const snapshot = mock.getSnapshot();
+      const busy = snapshot.operation || snapshot.run?.status === 'running' || snapshot.diagnostic.busy;
+      if (dirty.current || busy || document.querySelector('dialog[open]')) {
+        notify(dirty.current ? 'Сначала сохраните или отмените изменения.'
+          : busy ? 'Дождитесь завершения операции или отмените её.'
+            : 'Сначала закройте диалог.', 'warn');
+        sendToHost({ type: 'releaseResponse', request: message.request });
+        return;
+      }
+      sendToHost({ type: 'releaseResponse', request: message.request,
+        resume: { page: currentPage.current, snapshot } });
+    }
+    host?.addEventListener('message', receive);
+    return () => {
+      cancelAnimationFrame(paint);
+      host?.removeEventListener('message', receive);
+    };
   }, []);
 
   useEffect(() => {
@@ -115,8 +137,8 @@ export function App() {
 
   function nav(items: typeof navigation[number][]) {
     return items.map(({ id, label, icon: Icon }) => <button key={id} type="button" className="nav-item"
-      aria-current={page === id ? 'page' : undefined} onClick={() => switchPage(id)} title={label}>
-      <Icon size={16} aria-hidden /><span>{label}</span>
+      aria-current={page === id ? 'page' : undefined} aria-label={label} onClick={() => switchPage(id)}>
+      <Icon size={16} aria-hidden /><span className="nav-name" aria-hidden>{label}</span>
       {id === 'diagnostics' && activeIssue && <i className="nav-alert" />}
     </button>);
   }
@@ -126,7 +148,7 @@ export function App() {
       <aside className="sidebar">
         <div className="branding">
           <div className="brand-mark"><Zap size={19} aria-hidden /></div>
-          <div className="brand-copy"><strong>ZapretManager</strong><small>Рабочее пространство</small></div>
+          <strong className="brand-copy">ZapretManager</strong>
         </div>
         <nav aria-label="Основная навигация">
           <div className="nav-group"><div className="nav-label">Управление</div>{nav(navigation.slice(0, 4))}</div>
@@ -136,32 +158,25 @@ export function App() {
           <div className="preview-label"><FlaskConical size={14} aria-hidden /><span>Демо-сценарий</span></div>
           <Select label="Демо-сценарий" className="scenario-select" value={state.scenario} options={scenarios}
             onChange={value => switchScenario(value as Scenario)} />
-          <div className="sidebar-meta"><span>2.0 Preview</span><IconButton label="О приложении" icon={CircleHelp} kind="quiet" onClick={() => about(workspace)} /></div>
+          <div className="sidebar-meta"><span>Версия 2.0</span><IconButton label="О приложении" icon={CircleHelp} kind="quiet" onClick={() => about(workspace)} /></div>
         </div>
       </aside>
       <div className="workspace">
-        <div className="location-bar">
-          <div className="breadcrumb"><Shield size={15} aria-hidden /><span>Управление Zapret</span><ChevronRight size={13} aria-hidden /><strong>{active.label}</strong></div>
-          <div className="sandbox-label"><FlaskConical size={14} aria-hidden />Предпросмотр</div>
-        </div>
-        <main key={page + '/' + reset} className={page === 'profiles' ? 'main table-main' : 'main'}>
+        <main key={page + '/' + reset} className={page === 'profiles' ? 'main table-main' : 'main scroll-main'}>
           {page === 'profiles' ? <Screen /> : <ScrollArea label={active.label} className="page-scroll"><Screen /></ScrollArea>}
+          {['telegram', 'network', 'settings'].includes(page) && <div id="form-footer" />}
         </main>
         <footer className="status-bar">
           <Status tone={activeIssue ? 'error' : state.zapret === 'stopped' ? 'muted' : 'ok'}>
             {activeIssue ? 'Ошибка запуска' : state.zapret === 'stopped' ? 'Zapret остановлен' : 'Zapret работает'}
           </Status>
-          <span>{state.run?.status === 'running' ? `Проверка · ${state.run.done} из ${state.run.ids.length}`
-            : state.operation ?? 'Демонстрационные данные'}</span>
+          <span className="status-message" role="status" data-tone={notice?.tone}>
+            {notice?.text ?? (state.run?.status === 'running' ? `Проверка · ${state.run.done} из ${state.run.ids.length}`
+              : state.operation ?? 'Демонстрационные данные')}
+          </span>
         </footer>
       </div>
     </div>
     {sheet && <Dialog spec={sheet} onClose={() => setSheet(null)} />}
-    <div className="notification-region" role="status" aria-live="polite">
-      {notice && <div className="toast" data-tone={notice.tone}>
-        <CircleCheck size={17} aria-hidden /><span>{notice.text}</span>
-        <IconButton label="Закрыть уведомление" icon={X} kind="quiet" onClick={() => setNotice(null)} />
-      </div>}
-    </div>
   </WorkspaceContext.Provider>;
 }
