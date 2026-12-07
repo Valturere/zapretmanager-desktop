@@ -17,6 +17,8 @@ public sealed class RepositoryMaintenanceService
 
     public async Task<IpSetUpdateResult> UpdateIpSetListAsync(ZapretInstallation installation, CancellationToken cancellationToken = default)
     {
+        if (TcpProbeIpSetScope.HasPending(installation))
+            throw new InvalidOperationException("Сначала восстановите список IPSet после проверки.");
         var content = NormalizeRemoteText(await DownloadTextAsync(IpSetUrl, "Не удалось обновить список IPSet", cancellationToken));
         if (string.IsNullOrWhiteSpace(content))
         {
@@ -24,6 +26,8 @@ public sealed class RepositoryMaintenanceService
         }
 
         var currentMode = _ipSetService.GetModeValue(installation);
+        if (TcpProbeIpSetScope.HasPending(installation))
+            throw new InvalidOperationException("Состояние IPSet изменилось во время загрузки списка.");
         var listFile = Path.Combine(installation.ListsPath, "ipset-all.txt");
         var backupFile = listFile + ".backup";
         Directory.CreateDirectory(installation.ListsPath);

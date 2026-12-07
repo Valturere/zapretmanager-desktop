@@ -123,7 +123,7 @@ public sealed class DiagnosticsService
             CheckTcpTimestampsAsync(cancellationToken).GetAwaiter().GetResult());
         AddItem(tcpCheck.Item);
 
-        var staleWinDivertCheck = await RunStepAsync("Проверяем подвисший WinDivert...", CheckStaleWinDivert);
+        var staleWinDivertCheck = await RunStepAsync("Проверяем WinDivert...", () => CheckStaleWinDivert(installation));
         AddItem(staleWinDivertCheck.Item);
 
         var conflictingServicesCheck = await RunStepAsync("Проверяем конфликтующие bypass-службы...", CheckConflictingServices);
@@ -143,13 +143,10 @@ public sealed class DiagnosticsService
     public Task<bool> EnableTcpTimestampsAsync(CancellationToken cancellationToken = default)
         => RunNetshMutationAsync("interface tcp set global timestamps=enabled", cancellationToken);
 
-    public async Task<bool> RemoveStaleWinDivertAsync(CancellationToken cancellationToken = default)
+    public async Task<bool> RemoveStaleWinDivertAsync(ZapretInstallation? installation, CancellationToken cancellationToken = default)
     {
-        var stopMain = await RunScMutationAsync("stop", "WinDivert", cancellationToken);
-        var deleteMain = await RunScMutationAsync("delete", "WinDivert", cancellationToken);
-        _ = await RunScMutationAsync("stop", "WinDivert14", cancellationToken);
-        _ = await RunScMutationAsync("delete", "WinDivert14", cancellationToken);
-        return stopMain || deleteMain;
+        if (!IsStoppedDriverOfInstallation(installation, "WinDivert")) return false;
+        return await RunScMutationAsync("delete", "WinDivert", cancellationToken);
     }
 
     public async Task<IReadOnlyList<string>> RemoveConflictingServicesAsync(IEnumerable<string> services, CancellationToken cancellationToken = default)
@@ -647,22 +644,43 @@ public sealed class DiagnosticsService
         }
     }
 
-    private static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) CheckStaleWinDivert()
+    private static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) CheckStaleWinDivert(ZapretInstallation? installation)
     {
-        var winwsRunning = Process.GetProcessesByName("winws").Any();
+        var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.FirstGenerationExecutable))
+            .Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.SecondGenerationExecutable)))
+            .ToArray();
+        var winwsRunning = processes.Length > 0;
+        foreach (var process in processes)
+        {
+            process.Dispose();
+        }
         var windivertState = GetServiceState("WinDivert");
         var stale = !winwsRunning &&
                     (string.Equals(windivertState, "RUNNING", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(windivertState, "STOP_PENDING", StringComparison.OrdinalIgnoreCase));
 
+        var removable = !winwsRunning && IsStoppedDriverOfInstallation(installation, "WinDivert");
         return (new DiagnosticsCheckItem
         {
             Title = "WinDivert",
             Severity = stale ? DiagnosticsSeverity.Warning : DiagnosticsSeverity.Success,
             Message = stale
-                ? "winws.exe не запущен, но служба WinDivert активна. Её лучше удалить."
-                : "Подвисшей службы WinDivert не обнаружено."
-        }, stale);
+                ? "Служба WinDivert активна без процесса Zapret. Проверьте, использует ли её другое приложение."
+                : removable ? "Остановленный драйвер относится к выбранной сборке Zapret." : "Конфликт WinDivert не обнаружен."
+        }, removable);
+    }
+
+    private static bool IsStoppedDriverOfInstallation(ZapretInstallation? installation, string serviceName)
+    {
+        if (installation is null || GetServiceState(serviceName) != "STOPPED") return false;
+        using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+        if (key?.GetValue("ImagePath") is not string path) return false;
+        path = path.Trim().Trim('"');
+        if (path.StartsWith(@"\??\", StringComparison.Ordinal)) path = path[4..];
+        if (!Path.IsPathFullyQualified(path)) return false;
+        var file = Path.GetFileName(path);
+        return (file.Equals("WinDivert64.sys", StringComparison.OrdinalIgnoreCase) || file.Equals("WinDivert32.sys", StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), installation.BinPath, StringComparison.OrdinalIgnoreCase);
     }
 
     private static (DiagnosticsCheckItem Item, IReadOnlyList<string> Services) CheckConflictingServices()

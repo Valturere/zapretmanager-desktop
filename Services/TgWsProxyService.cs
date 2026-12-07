@@ -81,10 +81,13 @@ public sealed class TgWsProxyService
 
     public string CfProxyGuideUrl => "https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfProxy.md";
 
-    public TgWsProxyConfig LoadConfig()
+    public TgWsProxyConfig LoadConfig() => ReadConfig(migrate: true);
+
+    internal TgWsProxyConfig ReadConfig(bool migrate)
     {
-        MigrateEmptyPortableDirectory();
+        if (migrate) MigrateEmptyPortableDirectory();
         var config = CreateDefaultConfig();
+        if (!migrate) config.Secret = string.Empty;
         if (!File.Exists(ConfigPath))
         {
             return config;
@@ -103,6 +106,8 @@ public sealed class TgWsProxyService
             config.Secret = NormalizeSecret(ReadString(root, "secret", config.Secret));
             config.DcIpRules = ReadStringList(root, "dc_ip", config.DcIpRules);
             config.EnableCfProxy = ReadBool(root, "cfproxy", config.EnableCfProxy);
+            config.Http2Enabled = ReadBool(root, "h2", true);
+            config.DisableTls = ReadBool(root, "no_secure", false);
             config.UserCfProxyDomains = ReadStringList(root, "cfproxy_user_domain", []);
             config.UserCfProxyDomainEnabled = ReadBool(root, "cfproxy_user_domain_enabled", config.UserCfProxyDomains.Count > 0);
             config.WorkerDomains = ReadStringList(root, "cfproxy_worker_domain", []);
@@ -119,7 +124,7 @@ public sealed class TgWsProxyService
             return config;
         }
 
-        if (string.IsNullOrWhiteSpace(config.Secret))
+        if (migrate && string.IsNullOrWhiteSpace(config.Secret))
         {
             config.Secret = GenerateSecret();
         }
@@ -147,6 +152,8 @@ public sealed class TgWsProxyService
         payload["buf_kb"] = config.BufferKilobytes;
         payload["pool_size"] = config.PoolSize;
         payload["cfproxy"] = config.EnableCfProxy;
+        if (config.Http2Enabled.HasValue) payload["h2"] = config.Http2Enabled.Value;
+        if (config.DisableTls.HasValue) payload["no_secure"] = config.DisableTls.Value;
         payload["cfproxy_user_domain_enabled"] = config.UserCfProxyDomainEnabled;
         payload["cfproxy_user_domain"] = new JsonArray(config.UserCfProxyDomains.Select(static item => JsonValue.Create(item)).ToArray());
         payload["cfproxy_worker_enabled"] = config.WorkerEnabled;
@@ -1074,6 +1081,8 @@ public sealed class TgWsProxyService
         return new TgWsProxyConfig
         {
             AutoStart = true,
+            Http2Enabled = true,
+            DisableTls = false,
             Secret = GenerateSecretStatic()
         };
     }
@@ -1220,10 +1229,7 @@ public sealed class TgWsProxyService
             .Where(static asset => !string.IsNullOrWhiteSpace(asset.Name) && !string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl))
             .ToList();
 
-        return releaseAssets.FirstOrDefault(static asset => string.Equals(asset.Name, "TgWsProxy_windows.exe", StringComparison.OrdinalIgnoreCase))
-               ?? releaseAssets.FirstOrDefault(static asset =>
-                   asset.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                   asset.Name.Contains("windows", StringComparison.OrdinalIgnoreCase));
+        return releaseAssets.FirstOrDefault(asset => string.Equals(asset.Name, WindowsAssetName, StringComparison.OrdinalIgnoreCase));
     }
 
     private static ReleaseAsset? SelectWindowsAssetFromHtml(string html)
@@ -1241,11 +1247,13 @@ public sealed class TgWsProxyService
                 "https://github.com" + href))
             .ToList();
 
-        return assets.FirstOrDefault(static asset => string.Equals(asset.Name, "TgWsProxy_windows.exe", StringComparison.OrdinalIgnoreCase))
-               ?? assets.FirstOrDefault(static asset =>
-                   asset.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                   asset.Name.Contains("windows", StringComparison.OrdinalIgnoreCase));
+        return assets.FirstOrDefault(asset => string.Equals(asset.Name, WindowsAssetName, StringComparison.OrdinalIgnoreCase));
     }
+
+    private static string WindowsAssetName =>
+        System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+            ? "TgWsProxy_windows_arm64.exe"
+            : "TgWsProxy_windows.exe";
 
     private static string? ExtractTagName(HttpResponseMessage response)
     {

@@ -9,6 +9,8 @@ public sealed class TgWsProxyConfig
     public string Secret { get; set; } = string.Empty;
     public List<string> DcIpRules { get; set; } = ["2:149.154.167.220", "4:149.154.167.220"];
     public bool EnableCfProxy { get; set; } = true;
+    public bool? Http2Enabled { get; set; }
+    public bool? DisableTls { get; set; }
     public bool UserCfProxyDomainEnabled { get; set; }
     public List<string> UserCfProxyDomains { get; set; } = [];
     public bool WorkerEnabled { get; set; }

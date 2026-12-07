@@ -41,6 +41,8 @@ public sealed class IpSetService
 
     public void SetMode(ZapretInstallation installation, string targetMode)
     {
+        if (TcpProbeIpSetScope.HasPending(installation))
+            throw new InvalidOperationException("Сначала восстановите список IPSet после проверки.");
         var listFile = GetListFilePath(installation);
         var backupFile = listFile + ".backup";
         Directory.CreateDirectory(Path.GetDirectoryName(listFile)!);

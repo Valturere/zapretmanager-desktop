@@ -3,7 +3,6 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Diagnostics;
 using ZapretManager.Models;
@@ -13,7 +12,6 @@ namespace ZapretManager.Services;
 public sealed class UpdateService
 {
     private const string VersionUrl = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt";
-    private const string LatestReleaseApiUrl = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
     private const string ReleaseBaseUrl = "https://github.com/Flowseal/zapret-discord-youtube/releases/tag/";
     private const string ExpandedAssetsUrl = "https://github.com/Flowseal/zapret-discord-youtube/releases/expanded_assets/";
     private const string ManagerAppDataFolderName = "ZapretManager";
@@ -29,7 +27,8 @@ public sealed class UpdateService
         @"lists\ipset-exclude-user.txt",
         @"lists\ipset-all.txt",
         @"lists\ipset-all.txt.backup",
-        @"utils\game_filter.enabled"
+        GameModeService.RelativePath,
+        YouTubeWsService.RelativePath
     ];
 
     private readonly HttpClient _httpClient = new();
@@ -138,7 +137,7 @@ public sealed class UpdateService
 
             Directory.Move(swapPath, previousPath);
             DisableInternalCheckUpdates(previousPath);
-            DisableInternalCheckUpdatesForSiblingInstallations(restoredRootPath);
+            DisableInternalCheckUpdates(restoredRootPath);
 
             return new UpdateOperationResult
             {
@@ -232,27 +231,14 @@ public sealed class UpdateService
 
     private async Task<UpdateInfo> GetUpdateInfoFromApiAsync(string currentVersion, CancellationToken cancellationToken)
     {
-        using var response = await _httpClient.GetAsync(LatestReleaseApiUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        var root = await JsonNode.ParseAsync(stream, cancellationToken: cancellationToken) as JsonObject
-            ?? throw new InvalidOperationException("GitHub вернул пустые данные по релизу zapret.");
-
-        var tagName = root["tag_name"]?.GetValue<string>()?.Trim();
-        if (string.IsNullOrWhiteSpace(tagName))
-        {
-            throw new InvalidOperationException("GitHub вернул релиз zapret без версии.");
-        }
-
-        var latestVersion = NormalizeReleaseTag(tagName);
-        var asset = SelectZipAsset(root["assets"] as JsonArray);
+        var release = await new ZapretReleaseCatalog().GetLatestStableAsync(cancellationToken);
         return new UpdateInfo
         {
             CurrentVersion = currentVersion,
-            LatestVersion = latestVersion,
-            DownloadUrl = asset?.DownloadUrl,
-            ReleasePageUrl = root["html_url"]?.GetValue<string>()?.Trim() ?? (ReleaseBaseUrl + latestVersion)
+            LatestVersion = release.Version,
+            DownloadUrl = release.Generation is not null ? release.Archive?.DownloadUrl : null,
+            DownloadDigest = release.Archive?.Digest,
+            ReleasePageUrl = ReleaseBaseUrl + Uri.EscapeDataString(release.Tag)
         };
     }
 
@@ -287,21 +273,6 @@ public sealed class UpdateService
             : normalized;
     }
 
-    private static ReleaseAsset? SelectZipAsset(JsonArray? assets)
-    {
-        return assets?
-            .Select(static asset => asset as JsonObject)
-            .Where(static asset => asset is not null)
-            .Select(static asset => new ReleaseAsset(
-                asset!["name"]?.GetValue<string>()?.Trim() ?? string.Empty,
-                asset["browser_download_url"]?.GetValue<string>()?.Trim() ?? string.Empty))
-            .FirstOrDefault(static asset =>
-                asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-                asset.DownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private sealed record ReleaseAsset(string Name, string DownloadUrl);
-
     public async Task<UpdateOperationResult> InstallFreshAsync(string selectedPath, CancellationToken cancellationToken = default)
     {
         var update = await GetUpdateInfoAsync("unknown", cancellationToken);
@@ -310,13 +281,39 @@ public sealed class UpdateService
             throw new InvalidOperationException("Не удалось найти ссылку на скачивание актуальной сборки zapret.");
         }
 
-        var package = await DownloadAndExtractAsync(update.DownloadUrl, update.LatestVersion, cancellationToken);
+        return await InstallFreshAsync(selectedPath, update.DownloadUrl, update.LatestVersion, cancellationToken, update.DownloadDigest);
+    }
+
+    internal async Task<UpdateOperationResult> InstallFreshAsync(string selectedPath, string downloadUrl,
+        string version, CancellationToken cancellationToken, string? digest)
+    {
+        var package = await DownloadAndExtractAsync(downloadUrl, version, cancellationToken, digest);
+        string? staging = null;
         try
         {
             var targetRoot = ResolveFreshInstallTarget(selectedPath, package.Version);
-            Directory.CreateDirectory(targetRoot);
-            CopyDirectory(package.SourceRoot, targetRoot);
-            DisableInternalCheckUpdatesForSiblingInstallations(targetRoot);
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(targetRoot))
+                ?? throw new InvalidOperationException("Выберите папку установки внутри диска.");
+            staging = Path.Combine(parent, ".zapret-install-" + Guid.NewGuid().ToString("N"));
+            CopyDirectory(package.SourceRoot, staging);
+            DisableInternalCheckUpdates(staging);
+            var emptyTarget = Directory.Exists(targetRoot);
+            if (emptyTarget)
+            {
+                Directory.Delete(targetRoot);
+            }
+            try
+            {
+                Directory.Move(staging, targetRoot);
+            }
+            catch
+            {
+                if (emptyTarget)
+                {
+                    Directory.CreateDirectory(targetRoot);
+                }
+                throw;
+            }
 
             return new UpdateOperationResult
             {
@@ -329,6 +326,7 @@ public sealed class UpdateService
         }
         finally
         {
+            SafeDeleteDirectory(staging);
             SafeDeleteDirectory(package.TempRoot);
         }
     }
@@ -337,7 +335,8 @@ public sealed class UpdateService
         string rootPath,
         string downloadUrl,
         string latestVersion,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? downloadDigest = null)
     {
         if (!Directory.Exists(rootPath))
         {
@@ -350,47 +349,60 @@ public sealed class UpdateService
             throw new InvalidOperationException("Не удалось определить родительскую папку для обновления zapret.");
         }
 
-        var package = await DownloadAndExtractAsync(downloadUrl, latestVersion, cancellationToken);
+        var currentInstallation = new ZapretDiscoveryService().TryLoad(rootPath)
+            ?? throw new InvalidDataException("Текущая установка Zapret не прошла проверку.");
+        var package = await DownloadAndExtractAsync(downloadUrl, latestVersion, cancellationToken, downloadDigest);
         string? newRootPath = null;
         string? previousVersionPath = null;
         string? retainedPreviousPath = null;
         var previousVersionWasBusy = false;
         var previousVersionMoved = false;
+        var oldServiceRemoved = false;
+        ZapretInstallation? stagedInstallation = null;
+        ConfigProfile? oldServiceProfile = null;
 
         var serviceManager = new WindowsServiceManager();
-        var serviceStatus = serviceManager.GetStatus();
+        var serviceStatus = new ServiceStatusInfo();
         var processService = new ZapretProcessService();
         var fileLockInspector = new FileLockInspectorService();
-        var currentInstallation = new ZapretDiscoveryService().TryLoad(rootPath);
         string? busyProcessSummary = null;
 
         try
         {
             EnsureManagerIsNotRunningInside(rootPath);
-            DisableInternalCheckUpdatesForSiblingInstallations(rootPath);
+            serviceStatus = serviceManager.GetStatus();
+            if (serviceStatus.IsInstalled && !serviceStatus.BelongsTo(currentInstallation))
+                throw new InvalidOperationException("Служба Zapret относится к другой установке.");
+            if (!serviceStatus.IsRunning && !serviceStatus.IsStopped)
+                throw new InvalidOperationException("Дождитесь завершения запуска или остановки службы Zapret.");
+            DisableInternalCheckUpdates(rootPath);
 
-            if (currentInstallation is not null)
-                await new UpstreamDefaultsService().EnsureAsync(rootPath, currentInstallation.Version, cancellationToken);
+            await new UpstreamDefaultsService().EnsureAsync(rootPath, currentInstallation.Version, cancellationToken);
             var preservedFiles = BackupPreservedFiles(rootPath);
             newRootPath = GetUniquePath(Path.Combine(rootDirectory, BuildReleaseFolderName(package.Version)));
             Directory.CreateDirectory(newRootPath);
             CopyDirectory(package.SourceRoot, newRootPath);
-            RestorePreservedFiles(newRootPath, preservedFiles);
-            if (new ZapretDiscoveryService().TryLoad(newRootPath) is null)
-                throw new InvalidDataException("Новая установка zapret не прошла проверку.");
+            stagedInstallation = new ZapretDiscoveryService().TryLoad(newRootPath)
+                ?? throw new InvalidDataException("Новая установка zapret не прошла проверку.");
+            RestorePreservedFiles(newRootPath, preservedFiles, stagedInstallation);
+            ConfigProfile? newServiceProfile = null;
             if (serviceStatus.IsInstalled)
             {
+                oldServiceProfile = ResolveServiceProfile(currentInstallation, serviceStatus)
+                    ?? throw new InvalidOperationException("Не удалось определить исходный профиль службы Zapret.");
+                newServiceProfile = stagedInstallation.Profiles.FirstOrDefault(profile =>
+                    string.Equals(profile.FileName, oldServiceProfile.FileName, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidOperationException($"Профиль службы «{oldServiceProfile.FileName}» отсутствует в новом релизе. Сначала выберите совместимый профиль.");
+
                 await serviceManager.RemoveAsync();
+                oldServiceRemoved = true;
             }
 
-            await processService.StopCheckUpdatesShellsAsync();
-            if (currentInstallation is not null)
-            {
-                await processService.StopAsync(currentInstallation);
-                await processService.StopProcessesUsingInstallationAsync(currentInstallation);
-                await TryReleaseSafeLockingProcessesAsync(fileLockInspector, rootPath);
-                await WaitForInstallationReleaseAsync(processService, currentInstallation, TimeSpan.FromSeconds(20));
-            }
+            await processService.StopCheckUpdatesShellsAsync(currentInstallation);
+            await processService.StopAsync(currentInstallation);
+            await processService.StopProcessesUsingInstallationAsync(currentInstallation);
+            await TryReleaseSafeLockingProcessesAsync(fileLockInspector, rootPath);
+            await WaitForInstallationReleaseAsync(processService, currentInstallation, TimeSpan.FromSeconds(20));
 
             await WaitForDriverReleaseAsync(rootPath, TimeSpan.FromSeconds(60));
             previousVersionPath = GetPreviousVersionStoragePath(rootPath);
@@ -436,7 +448,9 @@ public sealed class UpdateService
                 }
             }
 
-            DisableInternalCheckUpdatesForSiblingInstallations(newRootPath);
+            DisableInternalCheckUpdates(newRootPath);
+            if (newServiceProfile is not null)
+                await serviceManager.InstallAsync(stagedInstallation, newServiceProfile, null, startImmediately: serviceStatus.IsRunning);
             SafeDeleteDirectory(retainedPreviousPath);
 
             return new UpdateOperationResult
@@ -452,6 +466,19 @@ public sealed class UpdateService
         }
         catch (Exception ex)
         {
+            if (oldServiceRemoved)
+            {
+                try
+                {
+                    if (serviceManager.GetStatus().BelongsTo(stagedInstallation)) await serviceManager.RemoveAsync();
+                }
+                catch (Exception stopError)
+                {
+                    throw new InvalidOperationException(
+                        "Не удалось удалить службу новой сборки. Обе установки сохранены для восстановления.",
+                        new AggregateException(ex, stopError));
+                }
+            }
             SafeDeleteDirectory(newRootPath);
             if (previousVersionMoved &&
                 !string.IsNullOrWhiteSpace(previousVersionPath) &&
@@ -460,7 +487,10 @@ public sealed class UpdateService
             {
                 try
                 {
-                    Directory.Move(previousVersionPath, rootPath);
+                    if (ArePathsOnSameVolume(previousVersionPath, rootPath))
+                        Directory.Move(previousVersionPath, rootPath);
+                    else
+                        CopyDirectory(previousVersionPath, rootPath);
                 }
                 catch
                 {
@@ -473,6 +503,20 @@ public sealed class UpdateService
                 try { Directory.Move(retainedPreviousPath, previousVersionPath); }
                 catch { /* Keep the retained backup available for recovery. */ }
             }
+            if (oldServiceRemoved && oldServiceProfile is not null)
+            {
+                try
+                {
+                    var original = new ZapretDiscoveryService().TryLoad(rootPath)
+                        ?? throw new InvalidOperationException("Исходная установка недоступна.");
+                    await serviceManager.InstallAsync(original, oldServiceProfile, null, startImmediately: serviceStatus.IsRunning);
+                }
+                catch (Exception restoreError)
+                {
+                    throw new InvalidOperationException("Не удалось восстановить службу исходной сборки.",
+                        new AggregateException(ex, restoreError));
+                }
+            }
             throw CreateFriendlyUpdateException(ex);
         }
         finally
@@ -481,47 +525,86 @@ public sealed class UpdateService
         }
     }
 
-    private async Task<DownloadedPackage> DownloadAndExtractAsync(string downloadUrl, string latestVersion, CancellationToken cancellationToken)
+    internal static ConfigProfile? ResolveServiceProfile(ZapretInstallation installation, ServiceStatusInfo status) =>
+        installation.Profiles.FirstOrDefault(profile =>
+            string.Equals(profile.FileName, status.ProfileToken, StringComparison.OrdinalIgnoreCase))
+        ?? installation.Profiles.FirstOrDefault(profile =>
+            string.Equals(profile.Name, status.ProfileName, StringComparison.OrdinalIgnoreCase));
+
+    private async Task<DownloadedPackage> DownloadAndExtractAsync(string downloadUrl, string latestVersion,
+        CancellationToken cancellationToken, string? digest)
     {
+        if (ReleaseVersion.Parse(latestVersion) is not { } expected ||
+            !Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri))
+        {
+            throw new InvalidDataException("Ссылка или версия релиза Zapret недействительна.");
+        }
+
+        var assetName = Path.GetFileName(Uri.UnescapeDataString(uri.AbsolutePath));
+        if (!assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+            !(ZapretReleaseCatalog.IsOfficialDownload(downloadUrl, latestVersion, assetName) ||
+              ZapretReleaseCatalog.IsOfficialDownload(downloadUrl, $"v{latestVersion}", assetName)))
+        {
+            throw new InvalidDataException("Архив не относится к официальному релизу Flowseal.");
+        }
+
         var tempRoot = Path.Combine(Path.GetTempPath(), "ZapretManager", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
-
         var zipPath = Path.Combine(tempRoot, "zapret-update.zip");
         var extractPath = Path.Combine(tempRoot, "extract");
-
         try
         {
-            await using (var stream = await _httpClient.GetStreamAsync(downloadUrl, cancellationToken))
+            await using (var stream = await _httpClient.GetStreamAsync(uri, cancellationToken))
             await using (var output = File.Create(zipPath))
             {
                 await stream.CopyToAsync(output, cancellationToken);
             }
+
+            if (!string.IsNullOrEmpty(digest))
+            {
+                await using var zip = File.OpenRead(zipPath);
+                var actual = "sha256:" + Convert.ToHexString(await SHA256.HashDataAsync(zip, cancellationToken));
+                if (!string.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException("SHA-256 архива не совпадает с GitHub Releases.");
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            ZipFile.ExtractToDirectory(zipPath, extractPath, overwriteFiles: false);
+            var sourceRoot = FindExtractedRoot(extractPath);
+            var installation = new ZapretDiscoveryService().TryLoad(sourceRoot);
+            if (installation is null || installation.Profiles.Count == 0 || installation.Engine.Generation != expected.Core.Major ||
+                ReleaseVersion.Parse(installation.Version) is not { } actualVersion || expected.CompareTo(actualVersion) != 0)
+            {
+                throw new InvalidDataException("Версия или структура распакованной сборки не соответствует релизу.");
+            }
+
+            UpstreamDefaultsService.Capture(sourceRoot);
+            return new DownloadedPackage(tempRoot, sourceRoot, latestVersion);
         }
-        catch (Exception ex) when (NetworkErrorTranslator.IsNetworkException(ex))
+        catch (Exception ex) when (NetworkErrorTranslator.IsNetworkException(ex) && !cancellationToken.IsCancellationRequested)
         {
-            throw NetworkErrorTranslator.CreateGitHubException(ex, "Не удалось скачать актуальную сборку zapret");
+            SafeDeleteDirectory(tempRoot);
+            throw NetworkErrorTranslator.CreateGitHubException(ex, "Не удалось скачать сборку Zapret");
         }
-
-        ZipFile.ExtractToDirectory(zipPath, extractPath, overwriteFiles: true);
-        var sourceRoot = FindExtractedRoot(extractPath);
-        UpstreamDefaultsService.Capture(sourceRoot);
-
-        return new DownloadedPackage(tempRoot, sourceRoot, latestVersion);
+        catch
+        {
+            SafeDeleteDirectory(tempRoot);
+            throw;
+        }
     }
 
     private static string FindExtractedRoot(string extractPath)
     {
-        if (File.Exists(Path.Combine(extractPath, "service.bat")) &&
-            File.Exists(Path.Combine(extractPath, "bin", "winws.exe")))
+        if (ZapretDiscoveryService.ResolveExecutable(extractPath, out _) is not null)
         {
             return extractPath;
         }
 
         var candidate = Directory
             .EnumerateDirectories(extractPath, "*", SearchOption.AllDirectories)
-            .FirstOrDefault(path =>
-                File.Exists(Path.Combine(path, "service.bat")) &&
-                File.Exists(Path.Combine(path, "bin", "winws.exe")));
+            .FirstOrDefault(path => ZapretDiscoveryService.ResolveExecutable(path, out _) is not null);
 
         if (candidate is null)
         {
@@ -547,37 +630,25 @@ public sealed class UpdateService
         return backup;
     }
 
-    public void DisableInternalCheckUpdatesForSiblingInstallations(string rootPath)
-    {
-        if (string.IsNullOrWhiteSpace(rootPath))
-        {
-            return;
-        }
-
-        DisableInternalCheckUpdates(rootPath);
-
-        var parentPath = Directory.GetParent(rootPath)?.FullName;
-        if (string.IsNullOrWhiteSpace(parentPath) || !Directory.Exists(parentPath))
-        {
-            return;
-        }
-
-        foreach (var directory in Directory.EnumerateDirectories(parentPath, "zapret*"))
-        {
-            if (!File.Exists(Path.Combine(directory, "service.bat")) ||
-                !File.Exists(Path.Combine(directory, "bin", "winws.exe")))
-            {
-                continue;
-            }
-
-            DisableInternalCheckUpdates(directory);
-        }
-    }
-
-    internal static void RestorePreservedFiles(string rootPath, IReadOnlyDictionary<string, byte[]> backup)
+    internal static void RestorePreservedFiles(string rootPath, IReadOnlyDictionary<string, byte[]> backup,
+        ZapretInstallation? stagedInstallation = null)
     {
         foreach (var (relativePath, bytes) in backup)
         {
+            if (stagedInstallation is not null && relativePath == GameModeService.RelativePath)
+            {
+                var game = GameModeService.Parse(Encoding.ASCII.GetString(bytes).Split('\n'), advanced: true);
+                if (!stagedInstallation.Engine.SupportsAdvancedGameFilter)
+                    game = new GameModeService.Settings(game.Mode, GameModeService.DefaultPorts, GameModeService.DefaultPorts);
+                new GameModeService().Save(stagedInstallation, game);
+                continue;
+            }
+            if (stagedInstallation is not null && relativePath == YouTubeWsService.RelativePath)
+            {
+                if (stagedInstallation.Engine.SupportsYouTubeWs)
+                    new YouTubeWsService().SetMode(stagedInstallation, YouTubeWsService.Parse(Encoding.ASCII.GetString(bytes).Split('\n')));
+                continue;
+            }
             var fullPath = Path.Combine(rootPath, relativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
             File.WriteAllBytes(fullPath, bytes);
@@ -679,9 +750,7 @@ public sealed class UpdateService
 
     private static bool IsValidStoredPreviousVersion(string path)
     {
-        return Directory.Exists(path) &&
-               File.Exists(Path.Combine(path, "service.bat")) &&
-               File.Exists(Path.Combine(path, "bin", "winws.exe"));
+        return ZapretDiscoveryService.ResolveExecutable(path, out _) is not null;
     }
 
     private static IEnumerable<string> EnumerateStoredPreviousVersionPaths(string rootPath)
@@ -803,7 +872,7 @@ public sealed class UpdateService
         }
     }
 
-    private static void DisableInternalCheckUpdates(string rootPath)
+    internal static void DisableInternalCheckUpdates(string rootPath)
     {
         var flagPath = Path.Combine(rootPath, "utils", "check_updates.enabled");
         if (!File.Exists(flagPath))

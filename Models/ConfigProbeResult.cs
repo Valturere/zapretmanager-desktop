@@ -14,6 +14,7 @@ public sealed class ConfigProbeResult
     public int SupplementaryTotalCount { get; init; }
     public required string Summary { get; init; }
     public string Details { get; init; } = string.Empty;
+    public bool LaunchFailed { get; init; }
     public List<string> FailedTargetNames { get; init; } = [];
     public List<string> PrimaryFailedTargetNames { get; init; } = [];
     public List<string> PartialTargetNames { get; init; } = [];

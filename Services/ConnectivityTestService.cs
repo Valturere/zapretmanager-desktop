@@ -15,9 +15,9 @@ namespace ZapretManager.Services;
 public sealed class ConnectivityTestService
 {
     private static readonly TimeSpan ProbeStartDelay = TimeSpan.FromMilliseconds(1200);
-    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMilliseconds(3000);
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan TypicalSilentStartDuration = TimeSpan.FromSeconds(4);
-    private static readonly HttpClient DnsHttpClient = new()
+    private static readonly HttpClient DnsHttpClient = new(new SocketsHttpHandler { UseProxy = false })
     {
         Timeout = TimeSpan.FromSeconds(3)
     };
@@ -54,7 +54,7 @@ public sealed class ConnectivityTestService
 
         try
         {
-            await _processService.StartAsync(installation, profile, silentMode: true);
+            await _processService.StartAsync(installation, profile, silentMode: true, cancellationToken);
             await WaitForWinwsStateAsync(installation, shouldBeRunning: true, cancellationToken);
             await Task.Delay(ProbeStartDelay, cancellationToken);
 
@@ -125,6 +125,18 @@ public sealed class ConnectivityTestService
                     .ThenBy(result => result.TargetName, StringComparer.OrdinalIgnoreCase)
                     .ToArray(),
                 AveragePingMilliseconds = latencyValues.Length == 0 ? null : (long)Math.Round(latencyValues.Average())
+            };
+        }
+        catch (ProfileLaunchException ex)
+        {
+            return new ConfigProbeResult
+            {
+                ConfigName = profile.Name,
+                SuccessCount = 0,
+                TotalCount = 0,
+                Summary = "Ошибка запуска",
+                Details = ex.Message,
+                LaunchFailed = true
             };
         }
         finally
@@ -230,17 +242,6 @@ public sealed class ConnectivityTestService
             : successCount > 0 || dnsFallbackCount > 0
                 ? ProbeOutcomeKind.Partial
                 : ProbeOutcomeKind.Failure;
-        var latencyValues = protocolChecks
-            .Where(result => result.DurationMs.HasValue)
-            .Select(result => result.DurationMs!.Value)
-            .ToArray();
-
-        var effectivePing = pingMilliseconds.HasValue && pingMilliseconds.Value > 0
-            ? pingMilliseconds
-            : latencyValues.Length == 0
-                ? null
-                : (long)Math.Round(latencyValues.Average());
-
         return new ConnectivityTargetResult
         {
             TargetName = target.Name,
@@ -249,7 +250,12 @@ public sealed class ConnectivityTestService
             HasDnsFallback = dnsFallbackCount > 0,
             HttpStatus = string.Join(" ", protocolChecks.Select(result => $"{result.Label}:{result.StatusText}")),
             Details = BuildPrimaryProtocolDetails(target.Name, outcome, protocolChecks),
-            PingMilliseconds = effectivePing,
+            PingMilliseconds = pingMilliseconds,
+            Checks =
+            [
+                ..protocolChecks.Select(result => new ConnectivityCheck(result.Label, result.StatusText, result.DurationMs)),
+                new ConnectivityCheck("PING", pingMilliseconds.HasValue ? "OK" : "ERROR", pingMilliseconds)
+            ],
             IsDiagnosticOnly = target.IsDiagnosticOnly,
             IsSupplementary = target.IsSupplementary
         };
@@ -366,10 +372,15 @@ public sealed class ConnectivityTestService
 
     private static IEnumerable<string> GetCurlArguments(Uri targetUri, ProtocolProbeDefinition definition, string? resolvedAddress = null)
     {
+        yield return "-q";
+        yield return "--noproxy";
+        yield return "*";
         yield return "-I";
         yield return "-s";
         yield return "-m";
         yield return ((int)Math.Ceiling(ProbeTimeout.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        yield return "--connect-timeout";
+        yield return "2";
         yield return "-o";
         yield return "NUL";
         yield return "-w";
@@ -806,6 +817,8 @@ public sealed class ConnectivityTestService
                 Outcome = success ? ProbeOutcomeKind.Success : ProbeOutcomeKind.Failure,
                 HttpStatus = success ? "PING OK" : "Timeout",
                 PingMilliseconds = success ? NormalizeDisplayedPing((long)Math.Round(samples.Average())) : null,
+                Checks = [new ConnectivityCheck("PING", success ? "OK" : "TIMEOUT",
+                    success ? NormalizeDisplayedPing((long)Math.Round(samples.Average())) : null)],
                 IsDiagnosticOnly = target.IsDiagnosticOnly,
                 IsSupplementary = target.IsSupplementary
             };
@@ -839,6 +852,7 @@ public sealed class ConnectivityTestService
         try
         {
             using var socket = new ClientWebSocket();
+            socket.Options.Proxy = new WebProxy();
             socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
 
             var stopwatch = Stopwatch.StartNew();
@@ -1068,33 +1082,8 @@ public sealed class ConnectivityTestService
             [new ProtocolProbeDefinition("HTTP", ["--http1.1"])];
     }
 
-    private static async Task WaitForWinwsStateAsync(ZapretInstallation installation, bool shouldBeRunning, CancellationToken cancellationToken)
-    {
-        for (var attempt = 0; attempt < 20; attempt++)
-        {
-            var isRunning = Process.GetProcessesByName("winws")
-                .Any(process =>
-                {
-                    try
-                    {
-                        var path = process.MainModule?.FileName;
-                        return !string.IsNullOrWhiteSpace(path) &&
-                               path.StartsWith(installation.RootPath, StringComparison.OrdinalIgnoreCase);
-                    }
-                    catch
-                    {
-                        return false;
-                    }
-                });
-
-            if (isRunning == shouldBeRunning)
-            {
-                return;
-            }
-
-            await Task.Delay(250, cancellationToken);
-        }
-    }
+    private Task WaitForWinwsStateAsync(ZapretInstallation installation, bool shouldBeRunning, CancellationToken cancellationToken)
+        => _processService.WaitForStateAsync(installation, shouldBeRunning, cancellationToken);
 
     private static bool IsSupplementaryDefaultTarget(string name, Uri uri)
     {

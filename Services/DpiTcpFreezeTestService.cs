@@ -27,7 +27,8 @@ public sealed class DpiTcpFreezeTestService
         ZapretInstallation installation,
         IReadOnlyList<ConfigProfile> profiles,
         IProgress<string>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<TcpFreezeConfigResult>? completedProfile = null)
     {
         if (profiles.Count == 0)
         {
@@ -42,10 +43,14 @@ public sealed class DpiTcpFreezeTestService
             throw new InvalidOperationException("Не удалось получить цели для проверки TCP 16-20.");
         }
 
+        if (!new WindowsServiceManager().GetStatus().IsStopped)
+            throw new InvalidOperationException("Перед проверкой дождитесь остановки службы Zapret.");
+        using var ipSet = TcpProbeIpSetScope.Begin(installation);
         var payloadPath = CreatePayloadFile();
         try
         {
             progress?.Report($"Загружен suite TCP 16-20: {targets.Count} целей.");
+            if (ipSet is not null) progress?.Report("На время проверки IPSet переключён в режим всех адресов.");
             progress?.Report($"Параметры: range 0-{RangeBytes - 1}, timeout {TimeoutSeconds} сек., параллельность {MaxParallelTargets}.");
 
             var summaries = new List<TcpFreezeConfigResult>();
@@ -56,22 +61,32 @@ public sealed class DpiTcpFreezeTestService
                 progress?.Report($"=== {profile.Name} ===");
 
                 await StopInstallationAsync(installation, cancellationToken);
-                await _processService.StartAsync(installation, profile, silentMode: true);
-                await WaitForWinwsStateAsync(installation, shouldBeRunning: true, cancellationToken);
-                await Task.Delay(1500, cancellationToken);
-
                 IReadOnlyList<TcpFreezeTargetResult> targetResults;
                 try
                 {
+                    if (!new WindowsServiceManager().GetStatus().IsStopped)
+                        throw new InvalidOperationException("Служба Zapret запущена во время проверки.");
+                    await _processService.StartAsync(installation, profile, silentMode: true, cancellationToken);
+                    await WaitForWinwsStateAsync(installation, shouldBeRunning: true, cancellationToken);
+                    await Task.Delay(1500, cancellationToken);
                     targetResults = await ProbeTargetsAsync(targets, payloadPath, progress, cancellationToken);
+                }
+                catch (ProfileLaunchException ex)
+                {
+                    var failed = BuildSummary(profile, []) with { LaunchError = ex.Message };
+                    summaries.Add(failed);
+                    completedProfile?.Invoke(failed);
+                    progress?.Report($"Ошибка запуска {profile.FileName}: {ex.Message}");
+                    continue;
                 }
                 finally
                 {
-                    await StopInstallationAsync(installation, cancellationToken);
+                    await StopInstallationAsync(installation, CancellationToken.None);
                 }
 
                 var summary = BuildSummary(profile, targetResults);
                 summaries.Add(summary);
+                completedProfile?.Invoke(summary);
                 progress?.Report(
                     $"Итог {summary.ConfigName}: OK {summary.OkCount}, BLOCKED {summary.BlockedCount}, FAIL {summary.FailCount}, UNSUP {summary.UnsupportedCount}.");
                 if (summary.BlockedTargets.Count > 0)
@@ -81,6 +96,7 @@ public sealed class DpiTcpFreezeTestService
             }
 
             var recommended = summaries
+                .Where(item => item.LaunchError is null && item.OkCount > 0)
                 .OrderByDescending(item => item.OkCount)
                 .ThenBy(item => item.BlockedCount)
                 .ThenBy(item => item.FailCount)
@@ -93,7 +109,9 @@ public sealed class DpiTcpFreezeTestService
             foreach (var summary in summaries)
             {
                 progress?.Report(
-                    $"{summary.ConfigName}: OK {summary.OkCount}, BLOCKED {summary.BlockedCount}, FAIL {summary.FailCount}, UNSUP {summary.UnsupportedCount}");
+                    summary.LaunchError is { } error
+                        ? $"{summary.ConfigName}: ошибка запуска. {error}"
+                        : $"{summary.ConfigName}: OK {summary.OkCount}, BLOCKED {summary.BlockedCount}, FAIL {summary.FailCount}, UNSUP {summary.UnsupportedCount}");
             }
 
             if (recommended is not null)
@@ -135,7 +153,7 @@ public sealed class DpiTcpFreezeTestService
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient
+        var client = new HttpClient(new SocketsHttpHandler { UseProxy = false })
         {
             Timeout = TimeSpan.FromSeconds(15)
         };
@@ -220,7 +238,19 @@ public sealed class DpiTcpFreezeTestService
         process.Start();
         var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            throw;
+        }
 
         var stdout = (await stdoutTask).Trim();
         var stderr = (await stderrTask).Trim();
@@ -285,10 +315,15 @@ public sealed class DpiTcpFreezeTestService
             CreateNoWindow = true
         };
 
+        startInfo.ArgumentList.Add("-q");
+        startInfo.ArgumentList.Add("--noproxy");
+        startInfo.ArgumentList.Add("*");
         startInfo.ArgumentList.Add("--range");
         startInfo.ArgumentList.Add($"0-{RangeBytes - 1}");
         startInfo.ArgumentList.Add("-m");
         startInfo.ArgumentList.Add(TimeoutSeconds.ToString());
+        startInfo.ArgumentList.Add("--connect-timeout");
+        startInfo.ArgumentList.Add("3");
         startInfo.ArgumentList.Add("-w");
         startInfo.ArgumentList.Add("%{http_code} %{size_upload} %{size_download} %{time_total}");
         startInfo.ArgumentList.Add("-o");
@@ -443,37 +478,8 @@ public sealed class DpiTcpFreezeTestService
         await WaitForWinwsStateAsync(installation, shouldBeRunning: false, cancellationToken);
     }
 
-    private static async Task WaitForWinwsStateAsync(ZapretInstallation installation, bool shouldBeRunning, CancellationToken cancellationToken)
-    {
-        for (var attempt = 0; attempt < 24; attempt++)
-        {
-            var isRunning = Process.GetProcessesByName("winws")
-                .Any(process =>
-                {
-                    try
-                    {
-                        var path = process.MainModule?.FileName;
-                        return !string.IsNullOrWhiteSpace(path) &&
-                               path.StartsWith(installation.RootPath, StringComparison.OrdinalIgnoreCase);
-                    }
-                    catch
-                    {
-                        return false;
-                    }
-                    finally
-                    {
-                        process.Dispose();
-                    }
-                });
-
-            if (isRunning == shouldBeRunning)
-            {
-                return;
-            }
-
-            await Task.Delay(300, cancellationToken);
-        }
-    }
+    private Task WaitForWinwsStateAsync(ZapretInstallation installation, bool shouldBeRunning, CancellationToken cancellationToken)
+        => _processService.WaitForStateAsync(installation, shouldBeRunning, cancellationToken);
 
     private static void TryDeleteFile(string path)
     {

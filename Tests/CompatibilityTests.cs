@@ -58,6 +58,29 @@ public sealed class CompatibilityTests : IDisposable
     }
 
     [Fact]
+    public void TelegramV112SecurityOptionsSurviveLegacyAndCurrentWrites()
+    {
+        var service = Proxy("""{"h2":false,"no_secure":true,"force_test_dc":true,"future":{"enabled":true}}""");
+        var config = service.LoadConfig();
+        Assert.False(config.Http2Enabled);
+        Assert.True(config.DisableTls);
+        Assert.True(config.ForceTestDc);
+
+        service.SaveConfig(new TgWsProxyConfig { Secret = config.Secret });
+        var preserved = service.LoadConfig();
+        Assert.False(preserved.Http2Enabled);
+        Assert.True(preserved.DisableTls);
+
+        preserved.Http2Enabled = true;
+        preserved.DisableTls = false;
+        service.SaveConfig(preserved);
+        var written = JsonNode.Parse(File.ReadAllText(service.ConfigPath))!;
+        Assert.True(written["h2"]!.GetValue<bool>());
+        Assert.False(written["no_secure"]!.GetValue<bool>());
+        Assert.True(written["future"]!["enabled"]!.GetValue<bool>());
+    }
+
+    [Fact]
     public void ModernDisabledDomainsAreKeptAndUnknownChangesBeforeSaveSurvive()
     {
         var service = Proxy("""{"cfproxy_user_domain":["a.example"],"cfproxy_user_domain_enabled":false,"cfproxy_worker_domain":"w.example","cfproxy_worker_enabled":false} """);
@@ -212,6 +235,69 @@ public sealed class CompatibilityTests : IDisposable
             Assert.Equal("keep account data", File.ReadAllText(Path.Combine(_root, channel, "Local Storage", "data")));
             foreach (var cache in caches) Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(_root, channel, cache)));
         }
+    }
+
+    [Theory]
+    [InlineData("2.0.0-rc2", "2.0.0-rc", true)]
+    [InlineData("2.0.0-rc10", "2.0.0-rc2", true)]
+    [InlineData("2.0.0", "2.0.0-rc10", true)]
+    [InlineData("1.10.4", "2.0.0-rc10", false)]
+    [InlineData("2.0.0-rc2", "2.0.0-rc.2", false)]
+    [InlineData("2.0.1+rebuild", "v2.0.1", false)]
+    [InlineData("stable-2026", "2.0.0", false)]
+    [InlineData("2.0.0", "unknown", false)]
+    public void StableAndPrereleaseVersionsAreComparedWithoutAutomaticDowngrades(string candidate, string installed, bool expected)
+    {
+        Assert.Equal(expected, new UpdateInfo { LatestVersion = candidate, CurrentVersion = installed }.IsUpdateAvailable);
+    }
+
+    [Fact]
+    public void DetectsTheEngineAndCapabilitiesFromFilesInsteadOfVersion()
+    {
+        var discovery = new ZapretDiscoveryService();
+        Put("service.bat", "rem LOCAL_VERSION=obsolete\nset \"LOCAL_VERSION=1.10.3\"\n:validate_game_filter_range");
+        var first = Put(@"bin\winws.exe", "fixture");
+        var legacy = Assert.IsType<ZapretInstallation>(discovery.TryLoad(_root));
+        Assert.Equal("1.10.3", legacy.Version);
+        Assert.Equal("winws", legacy.Engine.ProcessName);
+        Assert.Equal(1, legacy.Engine.Generation);
+        Assert.True(legacy.Engine.SupportsAdvancedGameFilter);
+        Assert.False(legacy.Engine.SupportsYouTubeWs);
+
+        Put(@"bin\winws2.exe", "fixture");
+        Assert.Null(discovery.TryLoad(_root, out var mixed));
+        Assert.Contains("winws.exe и winws2.exe", mixed);
+        File.Delete(first);
+        Assert.Null(discovery.TryLoad(_root, out var incomplete));
+        Assert.Contains("lua", incomplete);
+
+        Put(@"lua\zapret-lib.lua", "fixture");
+        Put("service.bat", "set \"LOCAL_VERSION=2.0.0\"\n:youtube_ws_status");
+        Put("future (strategy).bat", "fixture");
+        var modern = Assert.IsType<ZapretInstallation>(discovery.TryLoad(_root));
+        Assert.Equal(2, modern.Engine.Generation);
+        Assert.Equal("winws2.exe", modern.Engine.ExecutableName);
+        Assert.True(modern.Engine.SupportsYouTubeWs);
+        Assert.False(modern.Engine.SupportsAdvancedGameFilter);
+        Assert.Equal("future (strategy).bat", Assert.Single(modern.Profiles).FileName);
+    }
+
+    [Fact]
+    public async Task OriginalBatRunsWithSpacesAndLiteralShellCharactersInItsPath()
+    {
+        Put("service.bat", "set LOCAL_VERSION=2.0.0");
+        Put(@"bin\winws2.exe", "fixture");
+        Put(@"lua\zapret-lib.lua", "fixture");
+        Put("profile & %TEMP% (!).bat", "@echo off\r\necho original>marker.txt\r\n");
+        var installation = Assert.IsType<ZapretInstallation>(new ZapretDiscoveryService().TryLoad(_root));
+        var profile = Assert.Single(installation.Profiles);
+        var startInfo = ZapretBatchLauncher.CreateBatchStartInfo(installation, profile, suppressUpdateCheck: true);
+
+        using var process = System.Diagnostics.Process.Start(startInfo)!;
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(_root, "marker.txt")).Trim());
     }
 
     [Fact]

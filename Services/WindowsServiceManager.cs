@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
@@ -19,14 +20,17 @@ public sealed class WindowsServiceManager
         using var serviceKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{ServiceName}");
         var isInstalled = serviceKey is not null;
         var isRunning = false;
+        var isStopped = true;
         string? executablePath = null;
         string? installationRootPath = null;
         string? profileToken = null;
 
         if (isInstalled)
         {
-            var output = RunHidden("sc.exe", $"query {ServiceName}");
-            isRunning = output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
+            using var controller = new ServiceController(ServiceName);
+            var status = controller.Status;
+            isRunning = status == ServiceControllerStatus.Running;
+            isStopped = status == ServiceControllerStatus.Stopped;
             var imagePath = serviceKey?.GetValue("ImagePath") as string;
             executablePath = TryExtractExecutablePath(imagePath);
             _ = TryParseServiceHostArguments(imagePath, out installationRootPath, out profileToken);
@@ -36,6 +40,7 @@ public sealed class WindowsServiceManager
         {
             IsInstalled = isInstalled,
             IsRunning = isRunning,
+            IsStopped = isStopped,
             ProfileName = serviceKey?.GetValue("zapret-discord-youtube") as string,
             ExecutablePath = executablePath,
             InstallationRootPath = installationRootPath,
@@ -48,17 +53,13 @@ public sealed class WindowsServiceManager
         return InstallAsync(installation, profile, null);
     }
 
-    public async Task InstallAsync(ZapretInstallation installation, ConfigProfile profile, string? serviceHostExecutablePath)
+    public async Task InstallAsync(ZapretInstallation installation, ConfigProfile profile, string? serviceHostExecutablePath,
+        bool startImmediately = true)
     {
         var managerExecutablePath = GetManagerExecutablePath(serviceHostExecutablePath);
         var imagePath = BuildServiceBinaryPath(managerExecutablePath, installation.RootPath, profile.FileName);
-        var previousServiceExecutablePath = GetConfiguredExecutablePath();
-
         await RunHiddenAsync("netsh.exe", ["interface", "tcp", "set", "global", "timestamps=enabled"]);
-        await EnsureServiceRemovedAsync(ServiceName, TimeSpan.FromSeconds(15), previousServiceExecutablePath);
-        await TerminateServiceHostProcessesAsync(previousServiceExecutablePath);
-        await EnsureServiceRemovedAsync("WinDivert", TimeSpan.FromSeconds(10));
-        await EnsureServiceRemovedAsync("WinDivert14", TimeSpan.FromSeconds(10));
+        await RemoveAsync();
 
         ProcessRunResult create = new(1, string.Empty);
         for (var attempt = 0; attempt < 8; attempt++)
@@ -111,26 +112,10 @@ public sealed class WindowsServiceManager
             "/f"
         ]);
 
-        var start = await RunProcessAsync("sc.exe", ["start", ServiceName]);
-        if (start.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"Служба установлена, но не запустилась. Возможно, мешают остатки старой службы или WinDivert.{Environment.NewLine}{start.Output}");
-        }
-
-        await WaitForServiceStateAsync(ServiceName, shouldBeRunning: true, TimeSpan.FromSeconds(10));
-        var statusOutput = RunHidden("sc.exe", $"query {ServiceName}");
-        if (!statusOutput.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException(
-                $"Служба создалась, но не осталась запущенной. Возможно, служба не смогла стартовать winws.{Environment.NewLine}{statusOutput}");
-        }
+        if (startImmediately) await StartAsync();
     }
 
-    public async Task StopAsync()
-    {
-        await RunHiddenAsync("sc.exe", ["stop", ServiceName]);
-    }
+    public Task StopAsync() => EnsureServiceStoppedAsync(ServiceName, TimeSpan.FromSeconds(20));
 
     public async Task StartAsync()
     {
@@ -139,16 +124,10 @@ public sealed class WindowsServiceManager
         {
             throw new InvalidOperationException($"Не удалось запустить службу.{Environment.NewLine}{start.Output}");
         }
+        await WaitForRunningAsync();
     }
 
-    public async Task RemoveAsync()
-    {
-        var configuredExecutablePath = GetConfiguredExecutablePath();
-        await EnsureServiceRemovedAsync(ServiceName, TimeSpan.FromSeconds(15), configuredExecutablePath);
-        await TerminateServiceHostProcessesAsync(configuredExecutablePath);
-        await EnsureServiceRemovedAsync("WinDivert", TimeSpan.FromSeconds(10));
-        await EnsureServiceRemovedAsync("WinDivert14", TimeSpan.FromSeconds(10));
-    }
+    public Task RemoveAsync() => EnsureServiceRemovedAsync(ServiceName, TimeSpan.FromSeconds(20));
 
     public bool UsesExecutable(string executablePath)
     {
@@ -301,32 +280,38 @@ public sealed class WindowsServiceManager
         return result.Output;
     }
 
-    private static async Task EnsureServiceRemovedAsync(string serviceName, TimeSpan timeout, string? configuredExecutablePath = null)
+    private static async Task EnsureServiceStoppedAsync(string serviceName, TimeSpan timeout)
     {
         if (!ServiceExists(serviceName))
         {
             return;
         }
 
-        var serviceProcessId = await TryGetServiceProcessIdAsync(serviceName);
-        var stopResult = await RunProcessAsync("sc.exe", ["stop", serviceName]);
-        if (stopResult.ExitCode != 0 && !CanIgnoreStopFailure(stopResult.Output))
+        using var controller = new ServiceController(serviceName);
+        var status = controller.Status;
+        if (status == ServiceControllerStatus.Stopped)
         {
-            throw new InvalidOperationException(
-                $"Не удалось остановить службу {serviceName}.{Environment.NewLine}{stopResult.Output}");
+            return;
         }
-
-        if (!await WaitForServiceStoppedOrGoneAsync(serviceName, TimeSpan.FromSeconds(Math.Min(timeout.TotalSeconds, 10))))
+        if (status != ServiceControllerStatus.StopPending)
         {
-            await TerminateServiceProcessAsync(serviceProcessId);
-            await TerminateServiceProcessAsync(await TryGetServiceProcessIdAsync(serviceName));
-            await TerminateServiceHostProcessesAsync(configuredExecutablePath);
-            if (!await WaitForServiceStoppedOrGoneAsync(serviceName, TimeSpan.FromSeconds(5)))
+            var stopResult = await RunProcessAsync("sc.exe", ["stop", serviceName]);
+            if (stopResult.ExitCode != 0 && !CanIgnoreStopFailure(stopResult.Output))
             {
-                throw new InvalidOperationException($"Служба {serviceName} не остановилась вовремя перед удалением.");
+                throw new InvalidOperationException(
+                    $"Не удалось остановить службу {serviceName}.{Environment.NewLine}{stopResult.Output}");
             }
         }
 
+        if (ServiceExists(serviceName))
+        {
+            await Task.Run(() => controller.WaitForStatus(ServiceControllerStatus.Stopped, timeout));
+        }
+    }
+
+    private static async Task EnsureServiceRemovedAsync(string serviceName, TimeSpan timeout)
+    {
+        await EnsureServiceStoppedAsync(serviceName, timeout);
         if (!ServiceExists(serviceName))
         {
             return;
@@ -339,116 +324,9 @@ public sealed class WindowsServiceManager
                 $"Не удалось удалить службу {serviceName}.{Environment.NewLine}{deleteResult.Output}");
         }
 
-        await TerminateServiceProcessAsync(await TryGetServiceProcessIdAsync(serviceName));
-        await TerminateServiceHostProcessesAsync(configuredExecutablePath);
         if (!await WaitForServiceDeletionAsync(serviceName, timeout))
         {
             throw new InvalidOperationException($"Служба {serviceName} не была удалена вовремя.");
-        }
-    }
-
-    private static async Task<int?> TryGetServiceProcessIdAsync(string serviceName)
-    {
-        try
-        {
-            var result = await RunProcessAsync("sc.exe", ["queryex", serviceName]);
-            if (result.ExitCode != 0)
-            {
-                return null;
-            }
-
-            var match = Regex.Match(result.Output, @"PID\s*:\s*(?<pid>\d+)", RegexOptions.IgnoreCase);
-            if (!match.Success || !int.TryParse(match.Groups["pid"].Value, out var processId) || processId <= 0)
-            {
-                return null;
-            }
-
-            return processId;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static async Task TerminateServiceProcessAsync(int? processId)
-    {
-        if (processId is null || processId <= 0)
-        {
-            return;
-        }
-
-        try
-        {
-            using var process = Process.GetProcessById(processId.Value);
-            process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-        }
-        catch
-        {
-        }
-    }
-
-    private static async Task TerminateServiceHostProcessesAsync(string? configuredExecutablePath)
-    {
-        try
-        {
-            using var process = Process.Start(new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_Process -Filter \\\"name = 'ZapretManager.exe'\\\" | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, ($_.ExecutablePath ?? ''), (($_.CommandLine ?? '') -replace '[\\r\\n]+', ' ') }\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
-
-            if (process is null)
-            {
-                return;
-            }
-
-            var output = await process.StandardOutput.ReadToEndAsync();
-            await process.WaitForExitAsync();
-
-            var configuredFullPath = string.IsNullOrWhiteSpace(configuredExecutablePath)
-                ? null
-                : Path.GetFullPath(configuredExecutablePath);
-
-            foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            {
-                var parts = line.Split('|', 3);
-                if (parts.Length != 3 || !int.TryParse(parts[0], out var processId))
-                {
-                    continue;
-                }
-
-                var executablePath = string.IsNullOrWhiteSpace(parts[1]) ? null : Path.GetFullPath(parts[1]);
-                var commandLine = parts[2];
-                var looksLikeServiceHost = commandLine.Contains(ServiceHostArgument, StringComparison.OrdinalIgnoreCase);
-                var matchesConfiguredExecutable =
-                    !string.IsNullOrWhiteSpace(configuredFullPath) &&
-                    !string.IsNullOrWhiteSpace(executablePath) &&
-                    string.Equals(executablePath, configuredFullPath, StringComparison.OrdinalIgnoreCase);
-
-                if (!looksLikeServiceHost && !matchesConfiguredExecutable)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    using var targetProcess = Process.GetProcessById(processId);
-                    targetProcess.Kill(entireProcessTree: true);
-                    await targetProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                }
-                catch
-                {
-                }
-            }
-        }
-        catch
-        {
         }
     }
 
@@ -468,26 +346,17 @@ public sealed class WindowsServiceManager
         return true;
     }
 
-    private static async Task WaitForServiceStateAsync(string serviceName, bool shouldBeRunning, TimeSpan timeout)
+    private static Task WaitForRunningAsync() => Task.Run(() =>
     {
-        var started = DateTime.UtcNow;
-        while (DateTime.UtcNow - started < timeout)
-        {
-            var statusOutput = RunHidden("sc.exe", $"query {serviceName}");
-            var isRunning = statusOutput.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
-            if (isRunning == shouldBeRunning)
-            {
-                return;
-            }
-
-            await Task.Delay(350);
-        }
-    }
+        using var controller = new ServiceController(ServiceName);
+        controller.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+    });
 
     private static bool ServiceExists(string serviceName)
     {
         using var servicesKey = Registry.LocalMachine.OpenSubKey(ServicesRegistryPath);
-        return servicesKey?.OpenSubKey(serviceName) is not null;
+        using var serviceKey = servicesKey?.OpenSubKey(serviceName);
+        return serviceKey is not null;
     }
 
     private static bool IsMarkedForDeletion(string output)
@@ -495,29 +364,6 @@ public sealed class WindowsServiceManager
         return output.Contains("1072", StringComparison.OrdinalIgnoreCase) ||
                output.Contains("отмечена для удаления", StringComparison.OrdinalIgnoreCase) ||
                output.Contains("marked for deletion", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static async Task<bool> WaitForServiceStoppedOrGoneAsync(string serviceName, TimeSpan timeout)
-    {
-        var started = DateTime.UtcNow;
-        while (DateTime.UtcNow - started < timeout)
-        {
-            if (!ServiceExists(serviceName))
-            {
-                return true;
-            }
-
-            var statusOutput = RunHidden("sc.exe", $"query {serviceName}");
-            if (statusOutput.Contains("STOPPED", StringComparison.OrdinalIgnoreCase) ||
-                statusOutput.Contains("1060", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            await Task.Delay(350);
-        }
-
-        return false;
     }
 
     private static bool CanIgnoreStopFailure(string output)

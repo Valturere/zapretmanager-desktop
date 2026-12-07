@@ -12,6 +12,8 @@ public sealed class ZapretConfigurationParser
 
     public string BuildArguments(ZapretInstallation installation, ConfigProfile profile, bool useCompactPaths = false)
     {
+        if (installation.Engine.Generation != 1)
+            throw new NotSupportedException("Для Zapret 2 запускайте оригинальный BAT-профиль.");
         EnsureUserFiles(installation);
 
         var combined = new StringBuilder();
@@ -57,7 +59,7 @@ public sealed class ZapretConfigurationParser
             throw new InvalidOperationException($"Не удалось распарсить конфиг: {profile.FileName}");
         }
 
-        var (gameFilter, gameFilterTcp, gameFilterUdp) = GetGameFilterValues(installation.UtilsPath);
+        var (gameFilter, gameFilterTcp, gameFilterUdp) = GetGameFilterValues(installation);
         var binPrefix = useCompactPaths ? string.Empty : installation.BinPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var listsPrefix = useCompactPaths ? RelativeListsPrefix : installation.ListsPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var normalized = combined.ToString()
@@ -105,20 +107,14 @@ public sealed class ZapretConfigurationParser
         }
     }
 
-    private static (string GameFilter, string GameFilterTcp, string GameFilterUdp) GetGameFilterValues(string utilsPath)
+    private static (string GameFilter, string GameFilterTcp, string GameFilterUdp) GetGameFilterValues(ZapretInstallation installation)
     {
-        var flagPath = Path.Combine(utilsPath, "game_filter.enabled");
-        if (!File.Exists(flagPath))
+        var settings = new GameModeService().Read(installation);
+        return settings.Mode switch
         {
-            return ("12", "12", "12");
-        }
-
-        var mode = File.ReadLines(flagPath).FirstOrDefault()?.Trim().ToLowerInvariant();
-        return mode switch
-        {
-            "all" => ("1024-65535", "1024-65535", "1024-65535"),
-            "tcp" => ("1024-65535", "1024-65535", "12"),
-            "udp" => ("1024-65535", "12", "1024-65535"),
+            "all" => (settings.Tcp, settings.Tcp, settings.Udp),
+            "tcp" => (settings.Tcp, settings.Tcp, "12"),
+            "udp" => (settings.Udp, "12", settings.Udp),
             _ => ("12", "12", "12")
         };
     }

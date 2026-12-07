@@ -363,11 +363,11 @@ public partial class TcpFreezeWindow : Window
             ConfigName = descriptor.ConfigName,
             FileName = descriptor.FileName,
             FilePath = descriptor.FilePath,
-            OkCount = result?.OkCount,
-            BlockedCount = result?.BlockedCount,
-            FailCount = result?.FailCount,
-            UnsupportedCount = result?.UnsupportedCount,
-            SummaryText = BuildSummaryText(
+            OkCount = result?.LaunchError is null ? result?.OkCount : null,
+            BlockedCount = result?.LaunchError is null ? result?.BlockedCount : null,
+            FailCount = result?.LaunchError is null ? result?.FailCount : null,
+            UnsupportedCount = result?.LaunchError is null ? result?.UnsupportedCount : null,
+            SummaryText = result?.LaunchError is { } launchError ? $"Ошибка запуска: {launchError}" : BuildSummaryText(
                 result?.OkCount,
                 result?.BlockedCount,
                 result?.FailCount,

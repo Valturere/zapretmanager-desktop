@@ -86,7 +86,11 @@ public sealed class FileLockInspectorService
 
         Add(rootPath);
         Add(Path.Combine(rootPath, "service.bat"));
-        Add(Path.Combine(rootPath, "bin", "winws.exe"));
+        var executable = ZapretDiscoveryService.ResolveExecutable(rootPath, out _);
+        if (executable is not null)
+        {
+            Add(executable);
+        }
         Add(Path.Combine(rootPath, "utils", "check_updates.enabled"));
 
         foreach (var file in Directory.EnumerateFiles(rootPath, "*.bat", SearchOption.TopDirectoryOnly))

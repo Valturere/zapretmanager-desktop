@@ -1172,10 +1172,10 @@ public partial class MainWindow : Window
             ConfigName = descriptor.ConfigName,
             FileName = descriptor.FileName,
             FilePath = descriptor.FilePath,
-            OkCount = result?.OkCount,
-            BlockedCount = result?.BlockedCount,
-            FailCount = result?.FailCount,
-            UnsupportedCount = result?.UnsupportedCount,
+            OkCount = result?.LaunchError is null ? result?.OkCount : null,
+            BlockedCount = result?.LaunchError is null ? result?.BlockedCount : null,
+            FailCount = result?.LaunchError is null ? result?.FailCount : null,
+            UnsupportedCount = result?.LaunchError is null ? result?.UnsupportedCount : null,
             SummaryText = BuildTcpSummaryText(result),
             HasResult = result is not null
         };
@@ -1186,6 +1186,11 @@ public partial class MainWindow : Window
         if (result is null)
         {
             return string.Empty;
+        }
+
+        if (result.LaunchError is { } launchError)
+        {
+            return $"Ошибка запуска: {launchError}";
         }
 
         if (result.BlockedCount > 0 && result.BlockedTargets.Count > 0)

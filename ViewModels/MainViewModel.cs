@@ -120,6 +120,7 @@ public sealed partial class MainViewModel : ObservableObject
     private GameModeOption? _selectedUpdateCheckIntervalOption;
     private bool _autoUpdateIpSetOnStartupEnabled;
     private string? _updateDownloadUrl;
+    private string? _updateDownloadDigest;
     private string? _updateLatestVersion;
     private string? _tgWsProxyDownloadUrl;
     private string? _tgWsProxyLatestVersion;
@@ -1700,6 +1701,19 @@ public sealed partial class MainViewModel : ObservableObject
     public async Task InitializeAsync(bool startHidden = false)
     {
         await RefreshAsync();
+        if (_installation is not null && TcpProbeIpSetScope.HasPending(_installation))
+        {
+            try
+            {
+                TcpProbeIpSetScope.Recover(_installation);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Text.Json.JsonException or UnauthorizedAccessException)
+            {
+                LastActionText = $"Восстановление IPSet: {ex.Message}";
+                ShowInlineNotification(LastActionText, isError: true);
+                return;
+            }
+        }
         await TryMigrateInstalledServiceToCurrentVersionAsync();
 
         if (startHidden)
@@ -3087,6 +3101,7 @@ public sealed partial class MainViewModel : ObservableObject
             HasUpdate = false;
             _updateLatestVersion = null;
             _updateDownloadUrl = null;
+            _updateDownloadDigest = null;
             GameModeStatus = "Игровой режим: недоступен";
             LastActionText = "Действие: подключите рабочую папку zapret";
             RecommendedConfigText = "Рекомендуемый конфиг: сначала подключите сборку";
@@ -3105,7 +3120,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        _updateService.DisableInternalCheckUpdatesForSiblingInstallations(_installation.RootPath);
+        UpdateService.DisableInternalCheckUpdates(_installation.RootPath);
         HasPreviousVersion = _updateService.HasStoredPreviousVersion(_installation.RootPath);
         NotifyZapretPresentationChanged();
 
@@ -3212,10 +3227,10 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        var installation = _discoveryService.TryLoad(dialog.FolderName);
+        var installation = _discoveryService.TryLoad(dialog.FolderName, out var error);
         if (installation is null)
         {
-            DialogService.ShowInfo("В выбранной папке не найдено service.bat и bin\\winws.exe.");
+            DialogService.ShowInfo(error ?? "Не удалось прочитать выбранную установку Zapret.");
             return;
         }
 
@@ -3314,7 +3329,6 @@ public sealed partial class MainViewModel : ObservableObject
             await _serviceManager.RemoveAsync();
             await WaitForServiceRemovalAsync(TimeSpan.FromSeconds(20));
 
-            await _processService.StopAsync(null);
             await _processService.StopAsync(installationToDelete);
             await WaitForProcessExitAsync(installationToDelete, TimeSpan.FromSeconds(20));
             await WaitForDriverReleaseAsync(installationToDelete.RootPath, TimeSpan.FromSeconds(60));
@@ -3928,10 +3942,9 @@ public sealed partial class MainViewModel : ObservableObject
 
                 await _serviceManager.RemoveAsync();
                 await WaitForServiceRemovalAsync(TimeSpan.FromSeconds(20));
-                await _processService.StopCheckUpdatesShellsAsync();
-
                 if (installationForCleanup is not null)
                 {
+                    await _processService.StopCheckUpdatesShellsAsync(installationForCleanup);
                     RuntimeStatus = "Останавливаем активные процессы zapret перед удалением программы...";
                     await _processService.StopAsync(installationForCleanup);
                     await WaitForProcessExitAsync(installationForCleanup, TimeSpan.FromSeconds(15));
@@ -4398,6 +4411,8 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var serviceStatus = _serviceManager.GetStatus();
+        if (!serviceStatus.IsStopped && !serviceStatus.BelongsTo(installation))
+            throw new InvalidOperationException("Служба другой установки активна.");
         var shouldRestoreService = serviceStatus.IsRunning || ShouldRestoreSuspendedService(installation);
         var restoreProfile = !serviceStatus.IsRunning && _processService.GetRunningProcessCount(installation) > 0
             ? ResolveRestoreProfile()
@@ -4471,7 +4486,6 @@ public sealed partial class MainViewModel : ObservableObject
                     MarkSuspendedServiceForRestore(installation);
                     overlayAwareProgress.Report("Останавливаем установленную службу перед тестом...");
                     await _serviceManager.StopAsync();
-                    await Task.Delay(1000, cancellationToken);
                 }
                 else if (ShouldRestoreSuspendedService(installation))
                 {
@@ -4483,8 +4497,8 @@ public sealed partial class MainViewModel : ObservableObject
                 }
 
                 overlayAwareProgress.Report("Останавливаем связанные процессы текущей сборки...");
-                await StopRelatedInstallationsAsync(installation.RootPath, waitForDrivers: false, cancellationToken);
-                await Task.Delay(500, cancellationToken);
+                await _processService.StopAsync(installation);
+                await _processService.WaitForStateAsync(installation, false, cancellationToken);
 
                 RuntimeStatus = "Проверка TCP 16-20 выполняется...";
                 report = await _dpiTcpFreezeTestService.RunAsync(installation, profiles, overlayAwareProgress, cancellationToken);
@@ -4495,7 +4509,12 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (_installation is not null)
             {
-                if (shouldRestoreService)
+                if (TcpProbeIpSetScope.HasPending(installation))
+                {
+                    ClearSuspendedServiceRestore();
+                    overlayAwareProgress.Report("IPSet требуется восстановить перед запуском Zapret.");
+                }
+                else if (shouldRestoreService)
                 {
                     overlayAwareProgress.Report("Возвращаем установленную службу...");
                     await RestoreSuspendedServiceIfNeededAsync();
@@ -5313,6 +5332,8 @@ public sealed partial class MainViewModel : ObservableObject
             LastActionText = $"Действие: запускаем {runDescription}";
 
             var serviceStatus = _serviceManager.GetStatus();
+            if (!serviceStatus.IsStopped && !serviceStatus.BelongsTo(_installation))
+                throw new InvalidOperationException("Служба другой установки активна.");
             shouldRestoreService = serviceStatus.IsRunning || ShouldRestoreSuspendedService(_installation);
             var shouldRestoreProfile = !shouldRestoreService && _processService.GetRunningProcessCount(_installation) > 0;
             restoreProfile = shouldRestoreProfile ? ResolveRestoreProfile() : null;
@@ -5322,17 +5343,18 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 RuntimeStatus = "Останавливаем службу перед проверкой...";
                 await _serviceManager.StopAsync();
-                await Task.Delay(1000, cancellationToken);
             }
 
             RuntimeStatus = "Останавливаем активные процессы перед проверкой...";
-            await StopRelatedInstallationsAsync(_installation.RootPath, waitForDrivers: false, cancellationToken);
-            await Task.Delay(500, cancellationToken);
+            await _processService.StopAsync(_installation);
+            await _processService.WaitForStateAsync(_installation, false, cancellationToken);
 
             BeginProbeProgress(profilesToProbe.Count, shouldRestoreService || restoreProfile is not null);
             for (var index = 0; index < profilesToProbe.Count; index++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (!_serviceManager.GetStatus().IsStopped)
+                    throw new InvalidOperationException("Служба Zapret запустилась во время проверки.");
                 var profile = profilesToProbe[index];
                 RuntimeStatus = $"Проверяем {profile.Name} ({index + 1}/{profilesToProbe.Count})";
                 LastActionText = $"Действие: проверяем конфиг {profile.Name} ({index + 1}/{profilesToProbe.Count})";
@@ -6211,6 +6233,7 @@ public sealed partial class MainViewModel : ObservableObject
     private ConfigProbeResult? GetRecommendedResult()
     {
         return _probeResults.Values
+            .Where(item => !item.LaunchFailed)
             .OrderBy(item => item.PrimaryFailedTargetNames.Count)
             .ThenBy(item => item.PrimaryPartialTargetNames.Count)
             .ThenBy(item => item.SupplementaryFailedTargetNames.Count)
@@ -6239,9 +6262,9 @@ public sealed partial class MainViewModel : ObservableObject
                 FilePath = profile.FilePath,
                 Outcome = probeResult?.Outcome ?? ProbeOutcomeKind.Failure,
                 AveragePingMilliseconds = probeResult?.AveragePingMilliseconds,
-                SuccessCount = probeResult?.SuccessCount,
-                TotalCount = probeResult?.TotalCount,
-                PartialCount = probeResult?.PartialCount,
+                SuccessCount = probeResult?.LaunchFailed == true ? null : probeResult?.SuccessCount,
+                TotalCount = probeResult?.LaunchFailed == true ? null : probeResult?.TotalCount,
+                PartialCount = probeResult?.LaunchFailed == true ? null : probeResult?.PartialCount,
                 SummaryBadgeText = BuildSummaryBadgeText(probeResult),
                 Summary = probeResult?.Summary ?? string.Empty,
                 Details = probeResult?.Details ?? string.Empty
@@ -6322,6 +6345,7 @@ public sealed partial class MainViewModel : ObservableObject
             LastActionText = "Действие: проверяем обновления";
             updateInfo = await _updateService.GetUpdateInfoAsync(installationVersion);
             _updateDownloadUrl = updateInfo.DownloadUrl;
+            _updateDownloadDigest = updateInfo.DownloadDigest;
             _updateLatestVersion = updateInfo.LatestVersion;
             HasUpdate = updateInfo.IsUpdateAvailable && !string.IsNullOrWhiteSpace(updateInfo.DownloadUrl);
 
@@ -6350,6 +6374,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         _updateDownloadUrl = updateInfo.DownloadUrl;
+        _updateDownloadDigest = updateInfo.DownloadDigest;
         _updateLatestVersion = updateInfo.LatestVersion;
         HasUpdate = updateInfo.IsUpdateAvailable && !string.IsNullOrWhiteSpace(updateInfo.DownloadUrl);
 
@@ -6397,7 +6422,8 @@ public sealed partial class MainViewModel : ObservableObject
             UpdateStatus = $"Обновления: обновляем сборку до {_updateLatestVersion}...";
             RuntimeStatus = "Обновление: переносим ваши списки и ставим новую версию...";
             LastActionText = $"Действие: обновляем сборку до {_updateLatestVersion}";
-            updateResult = await _updateService.ApplyUpdateAsync(currentInstallation.RootPath, _updateDownloadUrl, _updateLatestVersion);
+            updateResult = await _updateService.ApplyUpdateAsync(currentInstallation.RootPath, _updateDownloadUrl, _updateLatestVersion,
+                downloadDigest: _updateDownloadDigest);
 
             _installation = _discoveryService.TryLoad(updateResult.ActiveRootPath);
             if (_installation is not null)
@@ -6479,6 +6505,21 @@ public sealed partial class MainViewModel : ObservableObject
         var previousVersion = previousInstallation?.Version ?? "предыдущая версия";
         var currentServiceStatus = _serviceManager.GetStatus();
         var shouldRestoreInstalledService = currentServiceStatus.IsInstalled;
+        if (shouldRestoreInstalledService)
+        {
+            if (!currentServiceStatus.BelongsTo(currentInstallation))
+            {
+                ShowInlineNotification("Служба относится к другой установке Zapret.", isError: true);
+                return;
+            }
+            var serviceProfile = UpdateService.ResolveServiceProfile(currentInstallation, currentServiceStatus);
+            if (serviceProfile is null || previousInstallation?.Profiles.Any(profile =>
+                    string.Equals(profile.FileName, serviceProfile.FileName, StringComparison.OrdinalIgnoreCase)) != true)
+            {
+                ShowInlineNotification("Профиль службы отсутствует в резервной сборке. Сначала выберите совместимый профиль.", isError: true);
+                return;
+            }
+        }
         var shouldRestore = DialogService.ConfirmCustom(
             $"Текущая версия: {currentInstallation.Version}{Environment.NewLine}Сохранённая предыдущая версия: {previousVersion}{Environment.NewLine}{Environment.NewLine}Откатить сборку сейчас?",
             "Zapret Manager",
@@ -6520,8 +6561,7 @@ public sealed partial class MainViewModel : ObservableObject
                 await WaitForServiceRemovalAsync(TimeSpan.FromSeconds(20));
             }
 
-            await _processService.StopCheckUpdatesShellsAsync();
-            await _processService.StopAsync(null);
+            await _processService.StopCheckUpdatesShellsAsync(currentInstallation);
             await _processService.StopAsync(currentInstallation);
             await WaitForProcessExitAsync(currentInstallation, TimeSpan.FromSeconds(20));
             await WaitForDriverReleaseAsync(currentInstallation.RootPath, TimeSpan.FromSeconds(60));
@@ -6553,7 +6593,8 @@ public sealed partial class MainViewModel : ObservableObject
                     if (restoredServiceProfile is not null)
                     {
                         RuntimeStatus = $"Откат: возвращаем службу для {restoredServiceProfile.Name}...";
-                        await _serviceManager.InstallAsync(_installation, restoredServiceProfile);
+                        await _serviceManager.InstallAsync(_installation, restoredServiceProfile, null,
+                            startImmediately: currentServiceStatus.IsRunning);
                         _settings.LastStartedConfigPath = restoredServiceProfile.FilePath;
                         RememberInstalledServiceProfile(restoredServiceProfile, saveImmediately: false);
                         _settingsService.Save(_settings);
@@ -7092,7 +7133,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task SelectInstallationAsync(ZapretInstallation installation, string actionText, bool checkUpdates = true)
     {
         _installation = installation;
-        _updateService.DisableInternalCheckUpdatesForSiblingInstallations(installation.RootPath);
+        UpdateService.DisableInternalCheckUpdates(installation.RootPath);
         var restoredUserFilesCount = _preservedUserDataService.RestoreToInstallation(installation);
         _settings.LastInstallationPath = installation.RootPath;
         _settingsService.Save(_settings);

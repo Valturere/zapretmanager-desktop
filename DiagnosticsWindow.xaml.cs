@@ -107,7 +107,7 @@ public partial class DiagnosticsWindow : Window
 
     private async void RemoveWinDivertButton_Click(object sender, RoutedEventArgs e)
     {
-        if (await _diagnosticsService.RemoveStaleWinDivertAsync())
+        if (await _diagnosticsService.RemoveStaleWinDivertAsync(_installation))
         {
             DialogService.ShowInfo("Попытка удаления WinDivert завершена.");
             await RefreshAsync();

@@ -11,4 +11,5 @@ public sealed record TcpFreezeConfigResult
     public required int BlockedCount { get; init; }
     public required IReadOnlyList<string> BlockedTargets { get; init; }
     public required IReadOnlyList<TcpFreezeTargetResult> TargetResults { get; init; }
+    public string? LaunchError { get; init; }
 }

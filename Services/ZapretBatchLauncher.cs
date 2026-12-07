@@ -11,73 +11,77 @@ internal static class ZapretBatchLauncher
         ZapretInstallation installation,
         ConfigProfile profile,
         TimeSpan detectionTimeout,
-        bool suppressUpdateCheck = true)
+        bool suppressUpdateCheck = true,
+        CancellationToken cancellationToken = default)
     {
-        var knownProcessIds = EnumerateMatchingWinwsProcesses(installation)
-            .Select(process => process.Id)
-            .ToHashSet();
+        var knownProcessIds = new HashSet<int>();
+        foreach (var process in EnumerateMatchingWinwsProcesses(installation))
+        {
+            using (process)
+            {
+                knownProcessIds.Add(process.Id);
+            }
+        }
 
         using var starterProcess = Process.Start(CreateBatchStartInfo(installation, profile, suppressUpdateCheck))
             ?? throw new InvalidOperationException($"Не удалось запустить профиль {profile.FileName}.");
 
-        var startedAtUtc = DateTime.UtcNow;
-        while (DateTime.UtcNow - startedAtUtc < detectionTimeout)
+        var timer = Stopwatch.StartNew();
+        try
         {
-            var matches = EnumerateMatchingWinwsProcesses(installation)
-                .OrderByDescending(GetSafeStartTimeUtc)
-                .ToList();
-
-            Process? candidate = null;
-            foreach (var process in matches)
+            while (timer.Elapsed < detectionTimeout)
             {
-                if (knownProcessIds.Contains(process.Id))
+                cancellationToken.ThrowIfCancellationRequested();
+                var matches = EnumerateMatchingWinwsProcesses(installation)
+                    .OrderByDescending(GetSafeStartTimeUtc)
+                    .ToList();
+                var candidate = matches.FirstOrDefault(process => !knownProcessIds.Contains(process.Id));
+                foreach (var process in matches)
                 {
-                    process.Dispose();
-                    continue;
+                    if (!ReferenceEquals(process, candidate)) process.Dispose();
                 }
+                if (candidate is not null) return candidate;
 
-                candidate = process;
-                break;
-            }
-
-            foreach (var process in matches)
-            {
-                if (!ReferenceEquals(process, candidate))
+                if (starterProcess.HasExited && starterProcess.ExitCode != 0)
                 {
-                    process.Dispose();
+                    throw new ProfileLaunchException(
+                        $"Профиль {profile.FileName} завершился до запуска {installation.Engine.ExecutableName}. Код выхода: {starterProcess.ExitCode}.");
                 }
+                await Task.Delay(250, cancellationToken);
             }
-
-            if (candidate is not null)
-            {
-                return candidate;
-            }
-
-            if (starterProcess.HasExited && starterProcess.ExitCode != 0)
-            {
-                throw new InvalidOperationException(
-                    $"Профиль {profile.FileName} завершился до запуска winws.exe. Код выхода: {starterProcess.ExitCode}.");
-            }
-
-            await Task.Delay(250);
+            throw new ProfileLaunchException($"Профиль {profile.FileName} не успел запустить {installation.Engine.ExecutableName}.");
         }
-
-        throw new InvalidOperationException(
-            $"Профиль {profile.FileName} не успел запустить winws.exe. На некоторых ПК запуск может занимать больше времени. Повторите попытку.");
+        catch
+        {
+            if (!starterProcess.HasExited)
+            {
+                starterProcess.Kill(entireProcessTree: true);
+                await starterProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            throw;
+        }
     }
 
-    private static ProcessStartInfo CreateBatchStartInfo(ZapretInstallation installation, ConfigProfile profile, bool suppressUpdateCheck)
+    internal static ProcessStartInfo CreateBatchStartInfo(ZapretInstallation installation, ConfigProfile profile, bool suppressUpdateCheck)
     {
+        var profilePath = Path.GetFullPath(profile.FilePath);
+        if (!string.Equals(Path.GetDirectoryName(profilePath), installation.RootPath, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetExtension(profilePath), ".bat", StringComparison.OrdinalIgnoreCase) ||
+            !installation.Profiles.Any(item => string.Equals(item.FilePath, profilePath, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException("Профиль не входит в выбранную установку Zapret.");
+        }
+
         var startInfo = new ProcessStartInfo
         {
-            FileName = "cmd.exe",
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
             WorkingDirectory = installation.RootPath,
+            Arguments = "/d /s /v:off /c \"\"%ZAPRETMANAGER_PROFILE_BAT%\"\"",
             UseShellExecute = false,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden
         };
-        startInfo.ArgumentList.Add("/c");
-        startInfo.ArgumentList.Add(profile.FilePath);
+        startInfo.Environment["ZAPRETMANAGER_PROFILE_BAT"] = profilePath;
 
         if (suppressUpdateCheck)
         {
@@ -87,9 +91,9 @@ internal static class ZapretBatchLauncher
         return startInfo;
     }
 
-    private static IEnumerable<Process> EnumerateMatchingWinwsProcesses(ZapretInstallation installation)
+    internal static IEnumerable<Process> EnumerateMatchingWinwsProcesses(ZapretInstallation installation)
     {
-        foreach (var process in Process.GetProcessesByName("winws"))
+        foreach (var process in Process.GetProcessesByName(installation.Engine.ProcessName))
         {
             if (BelongsToInstallation(process, installation))
             {
@@ -107,12 +111,11 @@ internal static class ZapretBatchLauncher
         try
         {
             var path = process.MainModule?.FileName;
-            return !string.IsNullOrWhiteSpace(path) &&
-                   path.StartsWith(installation.RootPath, StringComparison.OrdinalIgnoreCase);
+            return path is not null &&
+                   string.Equals(Path.GetFullPath(path), installation.Engine.ExecutablePath, StringComparison.OrdinalIgnoreCase);
         }
-        catch
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
         {
-            process.Dispose();
             return false;
         }
     }

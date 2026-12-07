@@ -6,50 +6,42 @@ namespace ZapretManager.Services;
 
 public sealed class ZapretProcessService
 {
-    public async Task StartAsync(ZapretInstallation installation, ConfigProfile profile, bool silentMode = false)
+    public async Task StartAsync(ZapretInstallation installation, ConfigProfile profile, bool silentMode = false,
+        CancellationToken cancellationToken = default)
     {
-        await EnableTcpTimestampsAsync();
-
         if (silentMode)
         {
             using var process = await ZapretBatchLauncher.StartAndAttachWinwsAsync(
                 installation,
                 profile,
-                ZapretBatchLauncher.DefaultSilentStartTimeout);
-            await Task.Delay(350);
-            if (!process.HasExited)
+                ZapretBatchLauncher.DefaultSilentStartTimeout, cancellationToken: cancellationToken);
+            await Task.Delay(350, cancellationToken);
+            if (process.HasExited)
             {
-                return;
+                throw new ProfileLaunchException(
+                    $"Профиль {profile.FileName}: {installation.Engine.ExecutableName} завершился с кодом {process.ExitCode}.");
             }
+            return;
         }
 
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "cmd.exe",
-            WorkingDirectory = installation.RootPath,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden
-        };
-        startInfo.ArgumentList.Add("/c");
-        startInfo.ArgumentList.Add(profile.FilePath);
-
-        Process.Start(startInfo);
+        await EnableTcpTimestampsAsync();
+        using var starter = Process.Start(ZapretBatchLauncher.CreateBatchStartInfo(installation, profile, suppressUpdateCheck: false))
+            ?? throw new InvalidOperationException($"Не удалось запустить профиль {profile.FileName}.");
     }
 
     public async Task StopAsync(ZapretInstallation? installation)
     {
-        foreach (var process in Process.GetProcessesByName("winws"))
+        if (installation is null)
+        {
+            return;
+        }
+
+        foreach (var process in ZapretBatchLauncher.EnumerateMatchingWinwsProcesses(installation))
         {
             try
             {
-                if (!BelongsToInstallation(process, installation))
-                {
-                    continue;
-                }
-
                 process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync();
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
             }
             catch
             {
@@ -74,9 +66,9 @@ public sealed class ZapretProcessService
         }
     }
 
-    public async Task StopCheckUpdatesShellsAsync()
+    public async Task StopCheckUpdatesShellsAsync(ZapretInstallation installation)
     {
-        foreach (var processId in GetCheckUpdatesShellProcessIds())
+        foreach (var processId in GetCheckUpdatesShellProcessIds(installation.RootPath))
         {
             try
             {
@@ -113,26 +105,38 @@ public sealed class ZapretProcessService
 
     public int GetRunningProcessCount(ZapretInstallation? installation)
     {
-        var count = 0;
-        foreach (var process in Process.GetProcessesByName("winws"))
+        if (installation is null)
         {
-            try
-            {
-                if (BelongsToInstallation(process, installation))
-                {
-                    count++;
-                }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                process.Dispose();
-            }
+            return 0;
+        }
+
+        var count = 0;
+        foreach (var process in ZapretBatchLauncher.EnumerateMatchingWinwsProcesses(installation))
+        {
+            process.Dispose();
+            count++;
         }
 
         return count;
+    }
+
+    internal async Task WaitForStateAsync(ZapretInstallation installation, bool shouldBeRunning, CancellationToken cancellationToken)
+    {
+        var timer = Stopwatch.StartNew();
+        while (timer.Elapsed < TimeSpan.FromSeconds(6))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((GetRunningProcessCount(installation) > 0) == shouldBeRunning)
+            {
+                return;
+            }
+            await Task.Delay(250, cancellationToken);
+        }
+
+        var state = shouldBeRunning ? "не запустился" : "не остановился";
+        var message = $"{installation.Engine.ExecutableName} {state} вовремя.";
+        if (shouldBeRunning) throw new ProfileLaunchException(message);
+        throw new TimeoutException(message);
     }
 
     public int GetProcessCountUsingInstallation(ZapretInstallation? installation)
@@ -143,25 +147,6 @@ public sealed class ZapretProcessService
         }
 
         return GetProcessIdsUsingInstallationRoot(installation.RootPath).Length;
-    }
-
-    private static bool BelongsToInstallation(Process process, ZapretInstallation? installation)
-    {
-        if (installation is null)
-        {
-            return true;
-        }
-
-        try
-        {
-            var path = process.MainModule?.FileName;
-            return string.IsNullOrWhiteSpace(path) ||
-                   path.StartsWith(installation.RootPath, StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return true;
-        }
     }
 
     private static async Task EnableTcpTimestampsAsync()
@@ -207,7 +192,7 @@ public sealed class ZapretProcessService
             var seedIds = snapshots
                 .Where(snapshot =>
                     snapshot.Name.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase) &&
-                    snapshot.CommandLine.Contains(installation.RootPath, StringComparison.OrdinalIgnoreCase))
+                    ReferencesInstallationRoot(snapshot.ExecutablePath, snapshot.CommandLine, installation.RootPath))
                 .Select(snapshot => snapshot.ProcessId)
                 .ToHashSet();
 
@@ -221,13 +206,14 @@ public sealed class ZapretProcessService
         }
     }
 
-    private static IEnumerable<int> GetCheckUpdatesShellProcessIds()
+    private static IEnumerable<int> GetCheckUpdatesShellProcessIds(string rootPath)
     {
         try
         {
             var snapshots = GetProcessSnapshots("cmd.exe", "powershell.exe");
             var seedIds = snapshots
-                .Where(snapshot => IsCheckUpdatesShell(snapshot.CommandLine))
+                .Where(snapshot => IsCheckUpdatesShell(snapshot.CommandLine) &&
+                    ReferencesInstallationRoot(snapshot.ExecutablePath, snapshot.CommandLine, rootPath))
                 .Select(snapshot => snapshot.ProcessId)
                 .ToHashSet();
 
@@ -364,11 +350,12 @@ public sealed class ZapretProcessService
 
     private static bool ReferencesInstallationRoot(string executablePath, string commandLine, string rootPath)
     {
+        var rootPrefix = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath)) + Path.DirectorySeparatorChar;
         if (!string.IsNullOrWhiteSpace(executablePath))
         {
             try
             {
-                if (Path.GetFullPath(executablePath).StartsWith(rootPath, StringComparison.OrdinalIgnoreCase))
+                if (Path.GetFullPath(executablePath).StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -379,7 +366,7 @@ public sealed class ZapretProcessService
         }
 
         return !string.IsNullOrWhiteSpace(commandLine) &&
-               commandLine.Contains(rootPath, StringComparison.OrdinalIgnoreCase);
+               commandLine.Contains(rootPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class ProcessSnapshot

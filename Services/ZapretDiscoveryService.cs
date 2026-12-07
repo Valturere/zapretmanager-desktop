@@ -34,22 +34,25 @@ public sealed class ZapretDiscoveryService
     }
 
     public ZapretInstallation? TryLoad(string rootPath)
+        => TryLoad(rootPath, out _);
+
+    public ZapretInstallation? TryLoad(string rootPath, out string? error)
     {
-        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+        var executable = ResolveExecutable(rootPath, out error);
+        if (executable is null)
         {
             return null;
         }
 
+        rootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
         var binPath = Path.Combine(rootPath, "bin");
         var listsPath = Path.Combine(rootPath, "lists");
         var utilsPath = Path.Combine(rootPath, "utils");
         var serviceBatPath = Path.Combine(rootPath, "service.bat");
-        var winwsPath = Path.Combine(binPath, "winws.exe");
-
-        if (!File.Exists(serviceBatPath) || !File.Exists(winwsPath))
-        {
-            return null;
-        }
+        var serviceLines = File.ReadAllLines(serviceBatPath);
+        var luaPath = Path.GetFileName(executable) == ZapretEngine.SecondGenerationExecutable
+            ? Path.Combine(rootPath, "lua")
+            : null;
 
         var profiles = Directory
             .GetFiles(rootPath, "*.bat", SearchOption.TopDirectoryOnly)
@@ -65,9 +68,51 @@ public sealed class ZapretDiscoveryService
             ListsPath = listsPath,
             UtilsPath = utilsPath,
             ServiceBatPath = serviceBatPath,
-            Version = ReadLocalVersion(serviceBatPath),
+            Version = ReadLocalVersion(serviceLines),
+            Engine = new ZapretEngine(
+                executable, luaPath,
+                serviceLines.Any(line => line.Trim().Equals(":validate_game_filter_range", StringComparison.OrdinalIgnoreCase)),
+                serviceLines.Any(line => line.Trim().Equals(":youtube_ws_status", StringComparison.OrdinalIgnoreCase))),
             Profiles = profiles
         };
+    }
+
+    internal static string? ResolveExecutable(string rootPath, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath) ||
+            !File.Exists(Path.Combine(rootPath, "service.bat")))
+        {
+            error = "Не найдена папка Zapret с файлом service.bat.";
+            return null;
+        }
+
+        var first = Path.Combine(Path.GetFullPath(rootPath), "bin", ZapretEngine.FirstGenerationExecutable);
+        var second = Path.Combine(Path.GetFullPath(rootPath), "bin", ZapretEngine.SecondGenerationExecutable);
+        var hasFirst = File.Exists(first);
+        var hasSecond = File.Exists(second);
+        if (hasFirst && hasSecond)
+        {
+            error = "В папке bin найдены winws.exe и winws2.exe. Укажите установку с одним ядром.";
+            return null;
+        }
+
+        if (hasSecond)
+        {
+            if (Directory.Exists(Path.Combine(rootPath, "lua")))
+            {
+                return second;
+            }
+            error = "В установке с winws2.exe отсутствует папка lua.";
+            return null;
+        }
+
+        if (hasFirst)
+        {
+            return first;
+        }
+        error = "В папке bin отсутствуют winws.exe и winws2.exe.";
+        return null;
     }
 
     private static IEnumerable<string> EnumerateSearchRoots(string startDirectory)
@@ -208,19 +253,15 @@ public sealed class ZapretDiscoveryService
                || name.Contains("dpi", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string ReadLocalVersion(string serviceBatPath)
+    private static string ReadLocalVersion(IEnumerable<string> serviceLines)
     {
-        foreach (var line in File.ReadLines(serviceBatPath))
+        foreach (var line in serviceLines)
         {
-            if (!line.Contains("LOCAL_VERSION", StringComparison.OrdinalIgnoreCase))
+            var assignment = Regex.Match(line, """^\s*@?set\s+"?LOCAL_VERSION\s*=\s*(?<version>[^"\s]+)"?\s*$""",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (assignment.Success)
             {
-                continue;
-            }
-
-            var parts = line.Split('=', 2, StringSplitOptions.TrimEntries);
-            if (parts.Length == 2)
-            {
-                return parts[1].Trim('"');
+                return assignment.Groups["version"].Value;
             }
         }
 
