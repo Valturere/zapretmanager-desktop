@@ -3,22 +3,24 @@ import {
   ShieldX, Square, WandSparkles,
 } from 'lucide-react';
 import type { BackendRequest } from '../contract';
-import { componentNames, defaultTargets, profiles, updateAvailable } from '../demo';
-import type { ComponentId, Tone } from '../model';
+import { componentNames, defaultTargets } from '../demo';
+import { activeProbe } from '../probe';
+import { availableUpdates } from '../releases';
+import type { Tone } from '../model';
 import { Button, Callout, PageHeader, Progress, Status } from '../ui/primitives';
 import { confirm, installService, openReport, useWorkspace } from '../workspace';
 
 export function Overview() {
   const ctx = useWorkspace();
   const { state, dispatch, navigate } = ctx;
-  const { components, service, telegramRunning, operation, run } = state;
-  const installed = components.zapret.installed;
+  const { components, service, telegramRunning, operation } = state;
+  const run = activeProbe(state);
+  const installation = components.zapret.installation;
+  const installed = installation?.version;
   const running = state.zapret === 'running' || state.zapret === 'service';
   const error = state.zapret === 'error';
-  const probing = run?.status === 'running';
-  const current = profiles.find(profile => profile.id === state.activeProfile)!;
-  const updates = (Object.keys(components) as ComponentId[]).filter(id =>
-    updateAvailable(id, components[id].installed, components[id].available));
+  const current = installation?.profiles.find(profile => profile.id === state.activeProfile);
+  const updates = availableUpdates(state);
   const tone: Tone = error ? 'error' : running ? 'ok' : 'muted';
   const ShieldIcon = error ? ShieldX : running ? ShieldCheck : ShieldOff;
   const headline = !installed ? 'Zapret не установлен' : error ? 'Zapret не запустился' : running ? 'Zapret работает' : 'Zapret остановлен';
@@ -27,8 +29,7 @@ export function Overview() {
       : running ? state.zapret === 'service' ? 'Профиль запущен как служба Windows.' : 'Профиль запущен вручную.'
         : 'Запустите выбранный профиль или подберите другой.';
   const send = (request: BackendRequest) => () => dispatch(request);
-  const candidateIds = profiles.filter(profile => profile.family === (installed?.startsWith('2.') ? '2' : '1')
-    && !state.hidden.includes(profile.id)).map(profile => profile.id);
+  const candidateIds = installation?.profiles.filter(profile => !state.hidden.includes(profile.id)).map(profile => profile.id) ?? [];
   function auto() {
     if (!installed) {
       confirm(ctx, 'Начать автоматическую настройку?',
@@ -58,22 +59,22 @@ export function Overview() {
               onClick={send({ operation: 'stopZapret', payload: {} })}>Остановить</Button>
               : <Button kind="primary" icon={Play} busy={operation === 'Запуск Zapret'} disabled={!!operation}
                 onClick={send({ operation: 'startZapret', payload: {} })}>Запустить</Button>}
-          <Button icon={WandSparkles} disabled={!!operation || probing || !candidateIds.length} onClick={auto}>Подобрать конфиг</Button>
+          <Button icon={WandSparkles} disabled={!!operation || !!run || (installed ? !candidateIds.length : !components.zapret.available)} onClick={auto}>Подобрать конфиг</Button>
         </div>
       </div>
-      {installed && <div className="profile-summary">
+      {installation && current && <div className="profile-summary">
         <span>Выбранный профиль</span>
         <strong title={current.name}>{current.name}</strong>
-        <small>{current.family === '2' ? 'winws2.exe · Lua' : 'winws.exe · BAT'}</small>
+        <small>{installation.engine.executable} · {current.format}</small>
         <Button kind="quiet" icon={ArrowRight} onClick={() => navigate('profiles')}>Открыть конфиг</Button>
       </div>}
     </section>
-    {probing && <div className="overview-progress">
+    {run && <div className="overview-progress">
       <div><strong>Проверка профилей</strong><span>{run.done} из {run.ids.length}</span></div>
       <Progress done={run.done} total={run.ids.length} label="Проверка профилей" />
       <Button onClick={send({ operation: 'cancelProbe', payload: {} })}>Отменить</Button>
     </div>}
-    {error && <Callout tone="error"><strong>Ошибка запуска winws</strong><p>Причину можно уточнить по журналу и результатам диагностики.</p>
+    {error && <Callout tone="error"><strong>Ошибка запуска {installation?.engine.executable ?? 'Zapret'}</strong><p>Причину можно уточнить по журналу и результатам диагностики.</p>
       <Button kind="quiet" icon={ArrowRight} onClick={() => navigate('diagnostics')}>Открыть диагностику</Button></Callout>}
     <div className="overview-grid">
       <section className="overview-services">
@@ -97,7 +98,7 @@ export function Overview() {
         </div>
         <div className="service-row">
           <ArrowDownToLine size={18} aria-hidden /><div><strong>Обновления</strong>
-            <small>{updates.length ? updates.map(id => componentNames[id]).join(', ') : 'Текущий канал · ' + (state.general.channel === 'stable' ? 'стабильный' : 'предварительный')}</small></div>
+            <small>{updates.length ? updates.map(({ id }) => componentNames[id]).join(', ') : 'Текущий канал · ' + (state.general.channel === 'stable' ? 'стабильный' : 'предварительный')}</small></div>
           <Status tone={updates.length ? 'warn' : 'muted'}>{updates.length ? `Доступно: ${updates.length}` : 'Нет обновлений'}</Status>
           <Button kind="quiet" disabled={!!operation} onClick={updates.length ? () => navigate('components') : send({ operation: 'checkUpdates', payload: {} })}>
             {updates.length ? 'Открыть' : 'Проверить'}</Button>

@@ -3,8 +3,10 @@ export type Theme = 'system' | 'dark' | 'light';
 export type Scenario = 'running' | 'first' | 'stopped' | 'service' | 'update' | 'error' | 'busy';
 export type Tone = 'ok' | 'muted' | 'warn' | 'error';
 export type Mode = 'connectivity' | 'tcp';
-export type ResultStatus = 'pending' | 'testing' | 'success' | 'partial' | 'blocked' | 'error' | 'cancelled';
+export type ResultStatus = 'pending' | 'testing' | 'success' | 'partial' | 'blocked' | 'unsupported' | 'error' | 'cancelled';
 export type ComponentId = 'zapret' | 'telegram' | 'manager';
+export type UpdateChannel = 'stable' | 'preview';
+export type CatalogMode = 'default' | 'new-release' | 'load-error' | 'empty' | 'install-error';
 export type ListId = 'targets' | 'include' | 'exclude' | 'subnets' | 'ipset' | 'hosts';
 export type LinkId = ComponentId | 'project' | 'guide' | 'license';
 
@@ -12,22 +14,45 @@ export interface ConfigProfile {
   id: string;
   name: string;
   file: string;
-  family: '1' | '2';
+  format: 'BAT' | 'Lua';
+}
+
+export type StandardCheck = 'http' | 'tls12' | 'tls13' | 'ping' | 'discordWs' | 'dnsFallback';
+export type StandardStatus = 'OK' | 'PARTIAL' | 'TIMEOUT' | 'ERROR' | 'UNSUPPORTED' | 'DNS_FALLBACK' | 'SKIPPED';
+export type TcpStatus = 'OK' | 'LIKELY_BLOCKED' | 'FAIL' | 'UNSUPPORTED';
+export type TcpProtocol = 'http' | 'tls12' | 'tls13';
+export type LaunchFailure = 'not-started' | 'exited' | 'timeout';
+
+export interface StandardTargetResult {
+  target: string;
+  checks: Partial<Record<StandardCheck, { status: StandardStatus; timeMs?: number }>>;
+}
+
+export interface TcpProtocolResult {
+  target: string;
+  protocol: TcpProtocol;
+  status: TcpStatus;
+  httpCode: number | null;
+  sentBytes: number | null;
+  receivedBytes: number | null;
+  timeMs: number | null;
 }
 
 export interface CheckResult {
   status: ResultStatus;
-  checked: number;
-  total: number;
-  latency: number | null;
-  targets: { name: string; verdicts: string[] }[];
-  counts?: Record<'OK' | 'Blocked' | 'Fail' | 'Unsupported', number>;
+  launchFailure?: LaunchFailure;
+  standard?: StandardTargetResult[];
+  tcp?: TcpProtocolResult[];
 }
 
 export interface ProbeRun {
   mode: Mode;
   ids: string[];
   targets: string[];
+  version: string;
+  startedAt: string;
+  endedAt?: string;
+  results: Record<string, CheckResult>;
   done: number;
   status: 'running' | 'complete' | 'cancelled';
   auto: boolean;
@@ -44,6 +69,38 @@ export interface InstalledComponent {
   installed: string | null;
   available: string;
   previous: string | null;
+  path: string;
+}
+
+export interface ZapretEngine {
+  generation: 1 | 2;
+  executable: 'winws.exe' | 'winws2.exe';
+  lua: boolean;
+  capabilities: { youtubeWs: boolean; advancedGameFilter: boolean };
+}
+
+export interface ZapretRelease {
+  tag: string;
+  version: string;
+  publishedAt: string;
+  prerelease: boolean;
+  archive: { name: string } | null;
+  compatibility: { supported: true } | { supported: false; reason: string };
+  engine: ZapretEngine;
+}
+
+export interface ZapretInstallation {
+  identity: string;
+  version: string;
+  path: string;
+  engine: ZapretEngine;
+  profiles: ConfigProfile[];
+}
+
+export interface ZapretComponent {
+  installation: ZapretInstallation | null;
+  backup: ZapretInstallation | null;
+  available: ZapretRelease | null;
   path: string;
 }
 
@@ -89,7 +146,7 @@ export interface GeneralSettings {
   minimizeToTray: boolean;
   updates: boolean;
   interval: string;
-  channel: 'stable' | 'preview';
+  channel: UpdateChannel;
 }
 
 export interface Snapshot {
@@ -99,13 +156,14 @@ export interface Snapshot {
   telegramRunning: boolean;
   activeProfile: string;
   hidden: string[];
-  components: Record<ComponentId, InstalledComponent>;
+  components: { zapret: ZapretComponent } & Record<Exclude<ComponentId, 'zapret'>, InstalledComponent>;
+  catalogMode: CatalogMode;
+  suppressedZapretReleases: Partial<Record<UpdateChannel, { tag: string; version: string }>>;
   telegram: TelegramSettings;
   network: NetworkSettings;
   general: GeneralSettings;
   lists: Record<ListId, string>;
-  results: Record<Mode, Record<string, CheckResult>>;
-  run: ProbeRun | null;
+  runs: Partial<Record<Mode, ProbeRun>>;
   diagnostic: { busy: boolean; done: number; checks: DiagnosticCheck[] };
   activity: { text: string; time: string; tone: Tone }[];
   logs: string[];

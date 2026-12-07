@@ -1,116 +1,163 @@
-import { ArrowDownToLine, ArrowUpRight, Box, FolderOpen, RotateCw, Send, Shield, Zap } from 'lucide-react';
+import { ArrowDownToLine, FlaskConical, FolderOpen, RotateCw, Send, Shield, Zap } from 'lucide-react';
 import { useState } from 'react';
-import type { ComponentAction } from '../contract';
+import type { ReactNode } from 'react';
+import type { ComponentAction, ZapretAction } from '../contract';
 import { sendToHost } from '../contract';
 import { componentNames } from '../demo';
-import type { ComponentId } from '../model';
-import { Button, Input, PageHeader, Status } from '../ui/primitives';
+import { connectedBuilds } from '../demo-releases';
+import type { CatalogMode, ComponentId, Tone } from '../model';
+import { isNewer } from '../releases';
+import { Button, Input, PageHeader, Setting, Status } from '../ui/primitives';
 import { Select } from '../ui/Select';
 import { confirm, openReport, useWorkspace } from '../workspace';
+import type { Workspace } from '../workspace';
+import { openReleasePicker, releaseNotes } from './ReleasePicker';
 
-const ids = ['zapret', 'telegram', 'manager'] as const;
 const icons = { zapret: Shield, telegram: Send, manager: Zap };
-const actions: Record<Exclude<ComponentAction, 'attach'>, string> = {
-  install: 'Установить', update: 'Обновить', reinstall: 'Переустановить', rollback: 'Откатить', remove: 'Удалить',
-};
+const actions = { install: 'Установить', update: 'Обновить', reinstall: 'Переустановить', rollback: 'Откатить', remove: 'Удалить' };
 const subtitles = { zapret: 'Управление сетевыми профилями', telegram: 'Локальный прокси для Telegram', manager: 'Настольное приложение' };
+const catalogs: { value: CatalogMode; label: string }[] = [
+  { value: 'default', label: 'Обычный каталог' },
+  { value: 'new-release', label: 'Появился новый релиз' },
+  { value: 'load-error', label: 'Ошибка получения каталога' },
+  { value: 'empty', label: 'Пустой каталог' },
+  { value: 'install-error', label: 'Сбой установки' },
+];
 
-function AttachForm({ current, close, save }: { current: string; close: () => void; save: (value: string) => void }) {
+function AttachForm({ examples, close, save }: { examples: string[]; close: () => void; save: (value: string) => void }) {
   const [path, setPath] = useState('');
   const valid = /^(?:[a-z]:\\|\\\\)\S/i.test(path.trim());
   return <>
-    <div className="dialog-content attach-form">
-      <Input label="Путь установки" value={path} placeholder={current}
+    <div className="dialog-content attach-form attach-grid">
+      <Input label="Путь установки" value={path} placeholder={examples[0]}
         onChange={event => setPath(event.target.value)} error={!!path && !valid && 'Укажите полный путь к папке Windows.'} />
-      <Button icon={FolderOpen} onClick={() => setPath(current)}>Найти автоматически</Button>
+      {examples.length === 1 ? <Button icon={FolderOpen} onClick={() => setPath(examples[0])}>Найти автоматически</Button>
+        : <Select label="Демонстрационная папка" value={examples.includes(path) ? path : 'example'}
+          options={[{ value: 'example', label: 'Выбрать пример папки', disabled: true }, ...examples.map(value => ({ value, label: value }))]}
+          onChange={setPath} />}
     </div>
     <footer className="dialog-actions"><Button onClick={close}>Отмена</Button>
       <Button kind="primary" disabled={!valid} onClick={() => { save(path.trim()); close(); }}>Подключить</Button></footer>
   </>;
 }
 
+function attach(ctx: Workspace, id: ComponentId, examples: string[], save: (path: string) => void) {
+  ctx.dialog({
+    title: `Подключить папку · ${componentNames[id]}`, description: 'Введите демонстрационный путь или выберите существующий пример.',
+    body: close => <AttachForm examples={examples} close={close} save={save} />,
+  });
+}
+
+function ComponentEntry({ id, installed, available, path, status, tone, engine, children }: {
+  id: ComponentId; installed?: string | null; available?: string | null; path?: string; status: string;
+  tone: Tone; engine?: string; children: ReactNode;
+}) {
+  const Icon = icons[id];
+  return <article className="component-entry" aria-labelledby={'component-' + id}>
+    <div className="component-heading">
+      <div className="service-icon"><Icon size={20} aria-hidden /></div>
+      <div className="component-name"><h2 id={'component-' + id}>{componentNames[id]}</h2><p>{subtitles[id]}</p></div>
+      <Status tone={tone}>{status}</Status>
+      <div className="actions">{children}</div>
+    </div>
+    <dl className="component-facts">
+      <div><dt>Установлено</dt><dd className="mono">{installed ?? '—'}</dd></div>
+      <div><dt>Доступно</dt><dd className="mono">{available ?? '—'}</dd></div>
+      {engine && <div><dt>Ядро</dt><dd className="mono">{engine}</dd></div>}
+      <div className="component-path"><dt>Путь установки</dt><dd className="mono" title={path}>{installed ? path : '—'}</dd></div>
+    </dl>
+  </article>;
+}
+
+function ZapretEntry({ ctx }: { ctx: Workspace }) {
+  const { dispatch, state } = ctx;
+  const { installation, available, backup } = state.components.zapret;
+  const busy = !!state.operation;
+  const hasUpdate = !!(installation && available && isNewer(available.version, installation.version));
+  const action = !installation ? 'install' : hasUpdate ? 'update' : 'reinstall';
+  const run = (request: ZapretAction) => dispatch({ operation: 'zapretVersion', payload: request });
+  function manage(value: string) {
+    if (value === 'attach') attach(ctx, 'zapret', connectedBuilds.map(build => build.path), path => run({ action: 'attach', path }));
+    else if (value === 'folder' && installation) openReport(ctx, 'Папка · Zapret', installation.path);
+    else if (value === 'releases') sendToHost({ type: 'openLink', id: 'zapret' });
+    else if (value === 'rollback' && backup) confirm(ctx, 'Восстановить резервную копию?',
+      `Локальная копия Zapret ${backup.version} · ${backup.engine.executable}. Профили будут восстановлены вместе с копией.`,
+      'Откатить', () => run({ action: 'rollback' }));
+    else if (value === 'remove') confirm(ctx, 'Удалить Zapret?',
+      'Демонстрационная установка и её резервная копия будут удалены.', 'Удалить', () => run({ action: 'remove' }), true);
+  }
+  function primary() {
+    const version = action === 'reinstall' ? installation?.version : available?.version;
+    const details = action !== 'reinstall' && available ? releaseNotes(available, installation).join(' ') : '';
+    confirm(ctx, `${actions[action]} Zapret ${version ?? ''}?`,
+      details || 'Операция применяется к демонстрационной сборке.', actions[action], () => run({ action }));
+  }
+  return <ComponentEntry id="zapret" installed={installation?.version} available={available?.version}
+    path={installation?.path} engine={installation?.engine.executable}
+    status={!installation ? 'Не установлен' : hasUpdate ? 'Есть обновление' : available ? 'Актуален' : 'Каталог недоступен'}
+    tone={!installation ? 'muted' : hasUpdate || !available ? 'warn' : 'ok'}>
+    <Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
+      disabled={busy || (!available && action !== 'reinstall')} onClick={primary}>{actions[action]}</Button>
+    <Button disabled={busy} onClick={() => openReleasePicker(ctx)}>Выбрать версию</Button>
+    <Select label="Управление · Zapret" value="more" disabled={busy} options={[
+      { value: 'more', label: 'Ещё', disabled: true }, { value: 'attach', label: 'Подключить папку' },
+      { value: 'folder', label: 'Открыть папку', disabled: !installation }, { value: 'releases', label: 'Релизы на GitHub' },
+      { value: 'rollback', label: 'Откатить', disabled: !backup }, { value: 'remove', label: 'Удалить', disabled: !installation },
+    ]} onChange={manage} />
+  </ComponentEntry>;
+}
+
+function OtherEntry({ ctx, id }: { ctx: Workspace; id: Exclude<ComponentId, 'zapret'> }) {
+  const { state, dispatch } = ctx;
+  const info = state.components[id];
+  const action = !info.installed ? 'install' : isNewer(info.available, info.installed) ? 'update' : 'reinstall';
+  const run = (operation: ComponentAction, path?: string) => dispatch({ operation: 'component', payload: { id, action: operation, path } });
+  function manage(value: string) {
+    if (value === 'attach') attach(ctx, id, [info.path], path => run('attach', path));
+    else if (value === 'autodetect') confirm(ctx, 'Найдена демонстрационная папка', info.path, 'Подключить', () => run('attach', info.path));
+    else if (value === 'folder') openReport(ctx, 'Папка · ' + componentNames[id], info.path);
+    else if (value === 'releases') sendToHost({ type: 'openLink', id });
+    else if (value === 'rollback' || value === 'remove') confirm(ctx, `${actions[value]} ${componentNames[id]}?`,
+      value === 'rollback' ? `Будет восстановлена версия ${info.previous}.` : 'Компонент будет удалён из демонстрационного состояния.',
+      actions[value], () => run(value), value === 'remove');
+  }
+  return <ComponentEntry id={id} installed={info.installed} available={info.available} path={info.path}
+    status={!info.installed ? 'Не установлен' : action === 'update' ? 'Есть обновление' : 'Актуален'}
+    tone={!info.installed ? 'muted' : action === 'update' ? 'warn' : 'ok'}>
+    <Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
+      disabled={!!state.operation} onClick={() => confirm(ctx, `${actions[action]} ${componentNames[id]}?`,
+        `Версия ${action === 'reinstall' ? info.installed : info.available} в демонстрационной установке.`,
+        actions[action], () => run(action))}>{actions[action]}</Button>
+    <Select label={'Управление · ' + componentNames[id]} value="more" disabled={!!state.operation} options={[
+      { value: 'more', label: 'Ещё', disabled: true }, { value: 'attach', label: 'Подключить папку' },
+      { value: 'autodetect', label: 'Найти автоматически' }, { value: 'folder', label: 'Открыть папку', disabled: !info.installed },
+      { value: 'releases', label: 'Релизы на GitHub' }, { value: 'rollback', label: 'Откатить', disabled: !info.previous },
+      { value: 'remove', label: 'Удалить', disabled: !info.installed },
+    ]} onChange={manage} />
+  </ComponentEntry>;
+}
+
 export function Components() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
-  const actual = state.components.zapret.installed;
-  const [generation, setGeneration] = useState(actual?.startsWith('2.') ? '2' : '1');
-  const versions = { '1': '1.10.4', '2': '2.0.0' } as const;
-  const previewVersion = versions[generation as keyof typeof versions];
-  const busy = !!state.operation;
-
-  function perform(id: ComponentId, action: ComponentAction, version?: string) {
-    const { installed, previous } = state.components[id];
-    if (action === 'attach') {
-      ctx.dialog({
-        title: `Подключить папку · ${componentNames[id]}`, description: 'Введите демонстрационный путь или подставьте пример найденной папки.',
-        body: close => <AttachForm current={state.components[id].path} close={close}
-          save={path => dispatch({ operation: 'component', payload: { id, action, path, version } })} />,
-      });
-      return;
-    }
-    const title = actions[action] + ' ' + componentNames[id] + '?';
-    const crossing = id === 'zapret' && !!installed && !!version && installed[0] !== version[0];
-    let description = `${componentNames[id]} ${version ?? state.components[id].available}. Действие выполняется в демонстрации.`;
-    if (crossing) description = `Переход с ${installed} на ${version} меняет поколение профилей. Будет создана демонстрационная резервная копия, доступная через «Откатить».`;
-    if (action === 'remove') description = 'Компонент будет удалён из демонстрационного состояния. Его можно установить снова.';
-    if (action === 'rollback') description = `Будет восстановлена резервная версия ${previous}. Текущая версия останется доступна для обратного отката.`;
-    confirm(ctx, crossing ? 'Сменить поколение Zapret?' : title, description, crossing ? 'Сменить поколение' : actions[action], () => {
-      dispatch({ operation: 'component', payload: { id, action, version } });
-      if (id === 'zapret' && action === 'rollback' && previous) setGeneration(previous.startsWith('2.') ? '2' : '1');
-    }, action === 'remove');
-  }
-
   return <div className="page components-page">
     <PageHeader title="Компоненты" description="Версии, установка и обслуживание компонентов ZapretManager.">
-      <Button icon={RotateCw} busy={state.operation === 'Проверка обновлений'} disabled={busy}
+      <Button icon={RotateCw} busy={state.operation === 'Проверка обновлений'} disabled={!!state.operation}
         onClick={() => dispatch({ operation: 'checkUpdates', payload: {} })}>Проверить обновления</Button>
     </PageHeader>
-    <section className="component-list" aria-label="Установленные компоненты">
-      {ids.map(id => {
-        const info = state.components[id];
-        const Icon = icons[id];
-        const available = id === 'zapret' ? previewVersion : info.available;
-        const action = !info.installed ? 'install' : info.installed !== available ? 'update' : 'reinstall';
-        const crossing = id === 'zapret' && !!info.installed && info.installed[0] !== available[0];
-        return <article className="component-entry" key={id}>
-          <div className="component-heading">
-            <div className="service-icon"><Icon size={20} aria-hidden /></div>
-            <div className="component-name"><h2>{componentNames[id]}</h2><p>{subtitles[id]}</p></div>
-            <Status tone={!info.installed ? 'muted' : action === 'update' ? 'warn' : 'ok'}>
-              {!info.installed ? 'Не установлен' : crossing ? 'Другое поколение' : action === 'update' ? 'Есть обновление' : 'Актуален'}
-            </Status>
-            <div className="actions">
-              <Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
-                disabled={busy} onClick={() => perform(id, action, available)}>{crossing ? 'Сменить поколение' : actions[action]}</Button>
-              <Select label={'Управление · ' + componentNames[id]} value="more" disabled={busy} options={[
-                { value: 'more', label: 'Ещё', disabled: true }, { value: 'attach', label: 'Подключить папку' },
-                { value: 'autodetect', label: 'Найти автоматически' }, { value: 'folder', label: 'Открыть папку', disabled: !info.installed },
-                { value: 'releases', label: 'Релизы на GitHub' }, { value: 'rollback', label: 'Откатить', disabled: !info.previous },
-                { value: 'remove', label: 'Удалить', disabled: !info.installed },
-              ]} onChange={value => {
-                if (value === 'autodetect') {
-                  confirm(ctx, 'Найдена демонстрационная папка', info.path, 'Подключить', () =>
-                    dispatch({ operation: 'component', payload: { id, action: 'attach', path: info.path, version: info.installed ?? available } }));
-                } else if (value === 'folder') openReport(ctx, 'Папка · ' + componentNames[id], info.path);
-                else if (value === 'releases') sendToHost({ type: 'openLink', id });
-                else perform(id, value as ComponentAction, value === 'attach' ? info.installed ?? available : undefined);
-              }} />
-            </div>
-          </div>
-          <dl className="component-facts">
-            <div><dt>Установлено</dt><dd className="mono">{info.installed ?? '—'}</dd></div>
-            <div><dt>Доступно</dt><dd className="mono">{available}</dd></div>
-            <div className="component-path"><dt>Путь установки</dt><dd className="mono" title={info.path}>{info.installed ? info.path : '—'}</dd></div>
-          </dl>
-          {id === 'zapret' && <div className="component-extra">
-            <div><Box size={16} aria-hidden /><span>Поколение Zapret</span></div>
-            <Select label="Поколение Zapret" value={generation} options={[
-              { value: '1', label: 'Zapret 1.x · winws.exe' }, { value: '2', label: 'Zapret 2.x · winws2.exe / Lua' },
-            ]} onChange={setGeneration} />
-            <Button icon={ArrowUpRight} kind="quiet" onClick={() => sendToHost({ type: 'openLink', id: 'zapret' })}>Релизы</Button>
-          </div>}
-        </article>;
-      })}
+    <section className="component-list" aria-label="Компоненты">
+      <ZapretEntry ctx={ctx} /><OtherEntry ctx={ctx} id="telegram" /><OtherEntry ctx={ctx} id="manager" />
     </section>
+    <details className="catalog-demo">
+      <summary><FlaskConical size={14} aria-hidden />Сценарии релизов Preview</summary>
+      <Setting label="Демонстрационный каталог">
+        <Select label="Демонстрационный каталог" value={state.catalogMode} options={catalogs} disabled={!!state.operation}
+          onChange={value => dispatch({ operation: 'setDemoCatalog', payload: { mode: value as CatalogMode } })} />
+      </Setting>
+      <Setting label="Проверка уведомлений" hint="Автопроверка следует глобальным настройкам обновления.">
+        <Button disabled={!!state.operation || !state.general.updates}
+          onClick={() => dispatch({ operation: 'checkUpdates', payload: { automatic: true } })}>Имитировать автопроверку</Button>
+      </Setting>
+    </details>
   </div>;
 }

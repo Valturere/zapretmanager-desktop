@@ -1,13 +1,15 @@
 import { ArrowDownToLine, FileText, Play, Search, ServerCog } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { profiles, targetPresets } from '../demo';
+import { targetPresets } from '../demo';
 import { editList } from '../list-editor';
-import { probeReport, resultLabels } from '../mock';
+import { isPingOnly } from '../demo-probe';
+import { activeProbe, recommendedProfile, resultLabels, standardSummary, targetsMatch, tcpSummary } from '../probe';
 import type { Mode } from '../model';
 import { Button, Callout, Input, PageHeader, Progress, Segmented, Status } from '../ui/primitives';
 import { Select } from '../ui/Select';
-import { confirm, installService, openReport, useWorkspace } from '../workspace';
-import { showDetails, showHidden } from './ProfileDetails';
+import { confirm, installService, useWorkspace } from '../workspace';
+import { showHidden } from './ProfileDetails';
+import { showProbeReport } from './ProbeReport';
 import { ProfileTable } from './ProfileTable';
 import type { Sort, SortField } from './ProfileTable';
 
@@ -16,40 +18,37 @@ const sets = [
   { value: 'all', label: 'Все домены' }, { value: 'youtube', label: 'YouTube' },
   { value: 'discord', label: 'Discord' }, { value: 'cloudflare', label: 'Cloudflare' }, { value: 'custom', label: 'Пользовательские цели' },
 ];
-const families = [
-  { value: 'current', label: 'Текущее поколение' }, { value: 'all', label: 'Все поколения' },
-  { value: '1', label: 'Zapret 1.x' }, { value: '2', label: 'Zapret 2.x' },
-];
 const nameCollator = new Intl.Collator('en', { numeric: true, ignorePunctuation: true });
 const statusCollator = new Intl.Collator('ru');
 
 export function Profiles() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
-  const installed = state.components.zapret.installed;
-  const family = installed?.startsWith('2.') ? '2' : '1';
-  const [mode, setMode] = useState<Mode>(state.run?.mode ?? 'connectivity');
+  const installed = state.components.zapret.installation;
+  const progress = activeProbe(state);
+  const [mode, setMode] = useState<Mode>(progress?.mode ?? 'connectivity');
   const [targetSet, setTargetSet] = useState('all');
-  const [familyFilter, setFamilyFilter] = useState('current');
   const [query, setQuery] = useState('');
   const [selection, setSelection] = useState(new Set([state.activeProfile]));
   const [sort, setSort] = useState<Sort>({ field: 'name', reverse: false });
   const anchor = useRef(state.activeProfile);
-  const run = state.run;
-  const busy = run?.status === 'running';
-  const results = state.results[mode];
-  const visible = installed ? profiles.filter(profile => !state.hidden.includes(profile.id)) : [];
-  const group = familyFilter === 'current' ? family : familyFilter;
-  const rows = visible.filter(profile => (group === 'all' || profile.family === group)
-    && profile.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).sort((a, b) => {
+  const run = state.runs[mode];
+  const visible = installed?.profiles.filter(profile => !state.hidden.includes(profile.id)) ?? [];
+  const custom = state.lists.targets.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  const rawTargets = targetSet === 'all' ? [...Object.values(targetPresets).flat(), ...custom]
+    : targetSet === 'custom' ? custom : targetPresets[targetSet as keyof typeof targetPresets];
+  const targets = [...new Set(rawTargets)].filter(name => mode !== 'tcp' || !isPingOnly(name));
+  const matchingRun = run && targetsMatch(run.targets, targets) ? run : undefined;
+  const results = matchingRun?.results ?? {};
+  const rows = visible.filter(profile => profile.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).sort((a, b) => {
     const { field, reverse } = sort;
     if (field === 'name') return nameCollator.compare(a.name, b.name) * (reverse ? -1 : 1);
     function metric(id: string, key: Exclude<SortField, 'name'>) {
       const result = results[id];
       switch (key) {
         case 'status': return resultLabels[result?.status ?? 'pending'];
-        case 'checked': return mode === 'tcp' ? result?.counts?.OK ?? -1 : result?.checked ?? -1;
-        case 'latency': return result?.latency ?? Number.MAX_SAFE_INTEGER;
+        case 'checked': return mode === 'tcp' ? tcpSummary(result)?.OK ?? -1 : standardSummary(result)?.passed ?? -1;
+        case 'latency': return standardSummary(result)?.latency ?? Number.MAX_SAFE_INTEGER;
       }
     }
     const first = metric(a.id, field);
@@ -58,17 +57,11 @@ export function Profiles() {
       : statusCollator.compare(String(first), String(second))) * (reverse ? -1 : 1);
   });
   const selected = rows.filter(profile => selection.has(profile.id));
-  const compatible = selected.filter(profile => profile.family === family);
-  const single = selected.length === 1 ? compatible[0] : undefined;
-  const custom = state.lists.targets.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
-  const targets = targetSet === 'all' ? [...new Set([...Object.values(targetPresets).flat(), ...custom])]
-    : targetSet === 'custom' ? custom : targetPresets[targetSet as keyof typeof targetPresets];
-  const best = Object.entries(results).filter(([id, result]) => result.status === 'success' && !state.hidden.includes(id))
-    .sort((a, b) => (a[1].latency ?? Infinity) - (b[1].latency ?? Infinity))[0];
-  const recommendation = best && profiles.find(profile => profile.id === best[0]);
+  const single = selected.length === 1 ? selected[0] : undefined;
+  const recommendation = recommendedProfile(matchingRun, visible, state.hidden);
 
   function start(all: boolean) {
-    const ids = (all ? visible.filter(profile => profile.family === family) : compatible).map(profile => profile.id);
+    const ids = (all ? visible : selected).map(profile => profile.id);
     dispatch({ operation: 'runProbe', payload: { mode, ids, targets } });
   }
 
@@ -113,38 +106,37 @@ export function Profiles() {
 
   return <div className="page profiles-page">
     <PageHeader title="Конфиги" description="Проверяйте профили и выбирайте подходящий для своей сети.">
-      <Button icon={FileText} disabled={!Object.keys(results).length} onClick={() => openReport(ctx, 'Отчёт проверки', probeReport(state, mode))}>Отчёт</Button>
+      <Button icon={FileText} disabled={!run} onClick={() => showProbeReport(ctx, mode)}>Отчёт</Button>
     </PageHeader>
     <div className="config-controls">
       <Segmented label="Режим проверки" items={modes} value={mode} onChange={value => setMode(value as Mode)} />
       <Select label="Цели проверки" value={targetSet} options={sets} onChange={setTargetSet} />
       <div className="actions probe-actions">
         <Button aria-label="Проверить выбранные" title="Проверить выбранные" className="probe-selected"
-          disabled={!compatible.length || busy || !!state.operation || !targets.length} onClick={() => start(false)}>
+          disabled={!selected.length || !!progress || !!state.operation || !targets.length} onClick={() => start(false)}>
           Проверить<span aria-hidden>выбранные</span>
         </Button>
-        <Button kind="primary" icon={Play} disabled={!installed || !visible.some(profile => profile.family === family) || busy || !!state.operation || !targets.length}
+        <Button kind="primary" icon={Play} disabled={!installed || !visible.length || !!progress || !!state.operation || !targets.length}
           onClick={() => start(true)}>Проверить все</Button>
       </div>
     </div>
     {state.network.youtube !== 'off' && (targetSet === 'youtube' || targetSet === 'all') &&
       <Callout>Режим YouTube WS может влиять на достоверность отдельных YouTube-тестов.</Callout>}
-    {!installed && !busy && <Callout><span>Для проверки профилей нужен Zapret. </span>
+    {!installed && <Callout><span>Для проверки профилей нужен Zapret. </span>
       <Button kind="quiet" icon={ArrowDownToLine} onClick={() => ctx.navigate('components')}>Открыть компоненты</Button></Callout>}
     <section className="config-region" aria-label="Конфиги">
       <div className="table-toolbar">
         <div className="search-field"><Search size={15} aria-hidden /><Input label="Найти профиль" type="search" value={query}
           placeholder="Найти профиль" onChange={event => setQuery(event.target.value)} /></div>
-        <Select label="Поколение профилей" value={familyFilter} options={families} onChange={setFamilyFilter} />
         <div className="actions profile-actions">
-          <Button icon={Play} disabled={!single || busy || !!state.operation}
+          <Button icon={Play} disabled={!single || !!progress || !!state.operation}
             onClick={() => dispatch({ operation: 'startZapret', payload: { profile: single!.id } })}>Запустить</Button>
-          <Button icon={ServerCog} disabled={!single || busy || !!state.operation}
+          <Button icon={ServerCog} disabled={!single || !!progress || !!state.operation}
             onClick={() => installService(ctx, single!.id)}>Служба</Button>
           <Select label="Действия с конфигами" value="actions" options={[
             { value: 'actions', label: 'Действия', disabled: true },
             { value: 'choose', label: 'Выбрать профиль', disabled: !single },
-            { value: 'hide', label: 'Скрыть выбранные', disabled: !selected.length || busy },
+            { value: 'hide', label: 'Скрыть выбранные', disabled: !selected.length || !!progress },
             { value: 'hidden', label: `Скрытые профили (${state.hidden.length})` },
             { value: 'edit', label: 'Редактировать цели' },
           ]} onChange={profileAction} />
@@ -153,15 +145,16 @@ export function Profiles() {
       <ProfileTable rows={rows} results={results} selection={selection} selected={state.activeProfile}
         running={state.zapret === 'running' || state.zapret === 'service'} mode={mode} sort={sort} onSort={sortBy}
         onSelect={select} onAll={() => setSelection(selected.length === rows.length ? new Set() : new Set(rows.map(profile => profile.id)))}
-        onDetails={profile => showDetails(ctx, mode, profile)} />
+        onDetails={profile => showProbeReport(ctx, mode, profile, matchingRun)} />
       <div className="table-footer">
-        {busy ? <><div className="table-progress"><strong>Проверено {run.done} из {run.ids.length}</strong><Progress done={run.done}
-          total={run.ids.length} label="Проверка конфигов" /></div>
+        {progress ? <><div className="table-progress"><strong>Проверено {progress.done} из {progress.ids.length}</strong><Progress done={progress.done}
+          total={progress.ids.length} label="Проверка конфигов" /></div>
           <Button onClick={() => dispatch({ operation: 'cancelProbe', payload: {} })}>Отменить</Button></>
           : <><span>{rows.length} профилей<span className="selection-count"> · Выбрано: {selected.length}</span></span>
-            {run?.mode === mode && run.status === 'cancelled' ? <Status>Отменено · {run.done} из {run.ids.length}</Status>
-              : recommendation && <button className="recommendation" type="button" onClick={() => showDetails(ctx, mode, recommendation)}>
-                Рекомендуем: <strong>{recommendation.name}</strong></button>}</>}
+            {recommendation && <button className="recommendation" type="button" onClick={() => showProbeReport(ctx, mode, recommendation, matchingRun)}>
+              Рекомендуем: <strong>{recommendation.name}</strong></button>}
+            {!recommendation && matchingRun?.status === 'cancelled' &&
+              <Status>Отменено · {matchingRun.done} из {matchingRun.ids.length}</Status>}</>}
       </div>
     </section>
   </div>;

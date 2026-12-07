@@ -1,7 +1,8 @@
-import type {
-  CheckResult, ComponentId, ConfigProfile, DiagnosticCheck, ListId, Mode, NetworkSettings, ResultStatus, Scenario,
-  Snapshot, TelegramSettings,
-} from './model';
+import type { ComponentId, DiagnosticCheck, ListId, NetworkSettings, Scenario, Snapshot, TelegramSettings } from './model';
+import { launchFailure, seededRun } from './demo-probe';
+import { defaultZapretPath, demoCatalog, demoInstallation, initialRelease } from './demo-releases';
+import { latestCompatible } from './releases';
+import { launchMessages } from './probe';
 
 export const componentNames: Record<ComponentId, string> = {
   zapret: 'Zapret', telegram: 'TG WS Proxy', manager: 'ZapretManager',
@@ -11,24 +12,6 @@ export const listNames: Record<ListId, string> = {
   targets: 'Домены для проверки', include: 'Включённые домены', exclude: 'Исключённые домены',
   subnets: 'Пользовательские IP-исключения', ipset: 'Список IPSet', hosts: 'Файл hosts',
 };
-
-export function updateAvailable(id: ComponentId, installed: string | null, available: string) {
-  return installed !== null && installed !== available && !(id === 'zapret' && installed.startsWith('2.'));
-}
-
-const profileNames = [
-  'general', 'general (ALT)', 'general (ALT 2)', 'general (ALT 3)', 'general (ALT 4)', 'general (ALT 5)',
-  'general (ALT 6)', 'general (ALT 7)', 'general (ALT 8)', 'general (ALT 9)',
-  'general (FAKE TLS AUTO)', 'general (FAKE TLS AUTO ALT 2)', 'general (SIMPLE FAKE)',
-  'general (SIMPLE FAKE ALT 2)', 'general (Расширенный профиль для нестабильных соединений и мобильных провайдеров)',
-  'winws2 · Базовый', 'winws2 · YouTube WS', 'winws2 · GameFilter', 'winws2 · Совместимость с Lua',
-  'winws2 · Расширенный', 'winws2 · Discord UDP', 'winws2 · Альтернативный',
-];
-
-export const profiles: ConfigProfile[] = profileNames.map((name, index) => {
-  const family = index < 15 ? '1' : '2';
-  return { id: String(index + 1), name, family, file: family === '1' ? name + '.bat' : 'profile-' + (index + 1) + '.lua' };
-});
 
 export const targetPresets = {
   youtube: ['www.youtube.com', 'i.ytimg.com', 'www.youtube-nocookie.com'],
@@ -53,29 +36,6 @@ export const networkDefaults: NetworkSettings = {
   youtube: 'off', discordFake: 'discord-default.bin', gameFake: 'game-default.bin',
 };
 
-export function resultFor(id: string, mode: Mode, targets: string[]): CheckResult {
-  const sequence: ResultStatus[] = ['success', 'partial', 'success', 'error', 'blocked', 'partial', 'success'];
-  const status = sequence[(Number(id) - 1) % sequence.length];
-  if (status === 'error') return { status, checked: 0, total: targets.length, latency: null, targets: [] };
-  const detail = targets.map((name, index) => {
-    if (mode === 'tcp') {
-      const base = status === 'blocked' ? 'Blocked' : status === 'partial' && index % 2 ? 'Fail' : 'OK';
-      return { name, verdicts: [base, base, index % 4 === 3 ? 'Unsupported' : base, base, base] };
-    }
-    const base = status === 'blocked' ? 'Недоступен' : status === 'partial' && index % 2 ? 'Тайм-аут' : 'OK';
-    return { name, verdicts: [base, base, index % 4 === 3 ? 'Тайм-аут' : base, base] };
-  });
-  const counts = { OK: 0, Blocked: 0, Fail: 0, Unsupported: 0 };
-  if (mode === 'tcp') for (const { verdicts } of detail) {
-    for (const verdict of verdicts) counts[verdict as keyof typeof counts]++;
-  }
-  return {
-    status, total: targets.length, checked: detail.filter(row => row.verdicts[0] === 'OK').length,
-    latency: status === 'blocked' ? null : 36 + Number(id) * 7, targets: detail,
-    ...(mode === 'tcp' ? { counts } : {}),
-  };
-}
-
 export const checks: DiagnosticCheck[] = [
   { name: 'Secure DNS в браузере', tone: 'warn', detail: 'Браузер может использовать собственный DNS-профиль.', action: 'Сверьте DNS браузера с настройками Windows.' },
   { name: 'Сторонние VPN и прокси', tone: 'warn', detail: 'Обнаружен неактивный виртуальный адаптер.', action: 'Сравните результаты с выключенным VPN.' },
@@ -90,21 +50,26 @@ export const checks: DiagnosticCheck[] = [
   { name: 'Доступ к папке компонентов', tone: 'ok', detail: 'Демонстрационная папка доступна.' },
 ];
 
-export const launchProblem: DiagnosticCheck = {
-  name: 'Запуск winws', tone: 'error', detail: 'Процесс завершился до инициализации.',
-  action: 'Возможна блокировка антивирусом. Проверьте журнал защиты и карантин Windows.',
-};
+export function launchProblem(state: Snapshot): DiagnosticCheck {
+  const executable = state.components.zapret.installation?.engine.executable ?? 'Zapret';
+  return {
+    name: `Запуск ${executable}`, tone: 'error', detail: launchMessages[launchFailure(state.activeProfile) ?? 'exited'],
+    action: 'Возможен конфликт служб или блокировка антивирусом. Проверьте журнал защиты, карантин и целостность файлов.',
+  };
+}
 
 export function makeScenario(scenario: Scenario): Snapshot {
   const first = scenario === 'first';
   const issue = scenario === 'error';
   const running = scenario === 'running' || scenario === 'service' || scenario === 'update';
   const update = scenario === 'update';
-  return {
+  const installation = first ? null : demoInstallation(initialRelease, defaultZapretPath, 'demo-initial');
+  const snapshot: Snapshot = {
     scenario, zapret: issue ? 'error' : scenario === 'service' ? 'service' : running ? 'running' : 'stopped',
-    service: scenario === 'service', telegramRunning: running, activeProfile: '3', hidden: [],
+    service: scenario === 'service', telegramRunning: running, activeProfile: first ? '' : '3', hidden: [],
+    catalogMode: 'default', suppressedZapretReleases: {},
     components: {
-      zapret: { installed: first ? null : '1.10.4', available: '1.10.4', previous: null, path: 'C:\\Demo\\Zapret\\Flowseal' },
+      zapret: { installation, backup: null, available: latestCompatible(demoCatalog('default'), 'stable'), path: defaultZapretPath },
       telegram: { installed: first ? null : update ? '1.11.1' : '1.12.0', available: '1.12.0', previous: null, path: 'C:\\Demo\\Zapret\\TgWsProxy_data' },
       manager: { installed: update ? '1.1.0' : '2.0.0', available: '2.0.0', previous: null, path: 'C:\\Demo\\Tools\\ZapretManager\\Portable\\Versions\\Current\\ZapretManager' },
     },
@@ -116,11 +81,8 @@ export function makeScenario(scenario: Scenario): Snapshot {
       exclude: 'local.example.test', subnets: '203.0.113.16/28', ipset: defaultIpSet,
       hosts: '# Демонстрационный файл hosts\n127.0.0.1 localhost\n::1 localhost',
     },
-    results: {
-      connectivity: first ? {} : Object.fromEntries(profiles.slice(0, 9).map(profile => [profile.id, resultFor(profile.id, 'connectivity', defaultTargets)])),
-      tcp: {},
-    },
-    run: null, diagnostic: { busy: false, done: first ? 0 : checks.length + Number(issue), checks: first ? [] : issue ? [launchProblem, ...checks] : checks },
+    runs: installation ? { connectivity: seededRun(installation, defaultTargets) } : {},
+    diagnostic: { busy: false, done: first ? 0 : checks.length + Number(issue), checks: first ? [] : checks },
     activity: first ? [] : [
       { text: issue ? 'Не удалось запустить winws' : running ? 'Запущен профиль general (ALT 2)' : 'Zapret остановлен', time: '10:42', tone: issue ? 'error' : running ? 'ok' : 'muted' },
       { text: 'Проверены обновления компонентов', time: '10:38', tone: 'muted' },
@@ -128,10 +90,12 @@ export function makeScenario(scenario: Scenario): Snapshot {
     ],
     logs: first ? [] : [
       '10:24:11  INFO   UI Preview · демонстрационный журнал',
-      '10:24:12  INFO   Загружено 22 демонстрационных профиля',
+      '10:24:12  INFO   Загружены профили демонстрационной сборки',
       '10:24:52  INFO   Проверка профилей завершена',
       issue ? '10:42:00  ERROR  winws завершился до инициализации' : '10:42:00  INFO   Состояние компонентов обновлено',
     ],
     operation: null, notice: null,
   };
+  if (issue) snapshot.diagnostic.checks = [launchProblem(snapshot), ...checks];
+  return snapshot;
 }

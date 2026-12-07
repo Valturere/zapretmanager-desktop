@@ -1,8 +1,26 @@
 import type {
-  ComponentId, GeneralSettings, LinkId, ListId, Mode, NetworkSettings, Page, Scenario, Snapshot, TelegramSettings,
+  CatalogMode, ComponentId, GeneralSettings, LinkId, ListId, Mode, NetworkSettings, Page, Scenario,
+  Snapshot, TelegramSettings, ZapretRelease,
 } from './model';
 
 export type ComponentAction = 'install' | 'update' | 'reinstall' | 'rollback' | 'remove' | 'attach';
+
+export type ZapretAction =
+  | { action: 'manual'; tag: string }
+  | { action: 'attach'; path: string }
+  | { action: Exclude<ComponentAction, 'attach'> };
+
+export interface ReleaseQuery {
+  includePrerelease: boolean;
+  query: string;
+  cursor?: string;
+}
+
+export interface ReleasePage {
+  releases: ZapretRelease[];
+  latestStableTag: string | null;
+  nextCursor?: string;
+}
 
 export interface Operations {
   startZapret: { profile?: string };
@@ -13,8 +31,10 @@ export interface Operations {
   cancelProbe: Record<string, never>;
   setHidden: { ids: string[]; hidden: boolean };
   runDiagnostics: Record<string, never>;
-  component: { id: ComponentId; action: ComponentAction; path?: string; version?: string };
-  checkUpdates: { id?: ComponentId };
+  component: { id: Exclude<ComponentId, 'zapret'>; action: ComponentAction; path?: string };
+  zapretVersion: ZapretAction;
+  checkUpdates: { id?: ComponentId; automatic?: boolean };
+  setDemoCatalog: { mode: CatalogMode };
   toggleTelegram: { action: 'start' | 'stop' | 'restart' };
   testCloudflare: { domains: string[] };
   saveTelegram: TelegramSettings;
@@ -33,6 +53,7 @@ export interface PreviewAdapter {
   getSnapshot: () => Snapshot;
   dispatch(request: BackendRequest): void;
   loadScenario(scenario: Scenario): void;
+  loadZapretReleases(query: ReleaseQuery, signal: AbortSignal): Promise<ReleasePage>;
 }
 
 export interface PreviewResume {

@@ -1,0 +1,75 @@
+.release-toolbar, .probe-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 6px 20px 10px;
+}
+.release-toolbar { justify-content: space-between; }
+.release-filter, .probe-filter { display: flex; align-items: center; gap: 9px; color: var(--secondary); }
+.release-scroll, .probe-report-scroll {
+  flex: 1 1 auto; height: min(390px, 50vh); margin-inline: 20px 10px; min-height: 0;
+}
+.release-scroll .scroll-content, .probe-report-scroll .scroll-content { padding-right: 12px; }
+.release-table, .probe-data {
+  width: 100%; table-layout: fixed; border-spacing: 0; text-align: left; font-size: 12px;
+}
+.release-table th, .release-table td, .probe-data th, .probe-data td {
+  border-bottom: 1px solid var(--line-soft); padding: 7px 6px; overflow-wrap: anywhere;
+}
+.release-table thead th, .probe-data thead th {
+  position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--secondary); font-weight: 600;
+}
+.release-table th:first-child { width: 30%; }
+.release-table th:last-child { width: 31%; }
+.release-table [data-selected="true"], .probe-data [data-recommended="true"] { background: var(--selected); }
+.release-choice { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.release-choice:has(:disabled) { cursor: default; }
+.release-choice input { margin: 0; accent-color: var(--primary); }
+.release-mark { display: block; margin-inline-start: 20px; color: var(--muted); font-size: 10px; font-weight: 500; }
+.release-state { padding: 14px 6px; color: var(--secondary); }
+.release-state p + .button { margin-top: 8px; }
+.release-notes { padding: 6px 20px 10px; }
+.release-notes p:first-child { margin-top: 0; }
+
+.dialog.report-dialog { width: min(940px, calc(100% - 24px)); }
+.probe-meta { padding: 0 20px 3px; flex-shrink: 0; }
+.probe-time, .probe-stats { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 13px; }
+.probe-time :is(time, span), .probe-targets, .probe-stats dt { color: var(--muted); font-size: 12px; }
+.probe-targets { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; }
+.probe-stats { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line-soft); }
+.probe-stats > div { display: flex; gap: 5px; }
+.probe-stats dd { font-weight: 600; }
+.probe-toolbar { padding-block: 5px 8px; }
+.probe-toolbar .button, .probe-toolbar .select { min-height: 30px; }
+.probe-toolbar > .select { width: min(270px, 100%); }
+.probe-toolbar small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.probe-toolbar .recommendation { text-align: left; }
+.probe-filter { margin-left: auto; }
+.probe-report-scroll { height: min(430px, 54vh); }
+.probe-data td[data-tone] { color: var(--tone); }
+.probe-data tbody th { font-weight: 500; }
+.probe-data th:first-child { width: 28%; }
+.probe-data.tcp-detail th:first-child { width: 22%; }
+.probe-data.tcp-detail th:last-child { width: 16%; }
+.tcp-detail thead th { font-size: 11px; }
+.tcp-detail [data-target-start="true"] > * { border-top: 1px solid var(--line); }
+.probe-data th:first-child, .probe-data td:first-child { padding-left: 9px; }
+.probe-summary th > button { border: 0; background: none; color: inherit; text-align: left; padding: 0; }
+.probe-summary th > button > svg { margin-inline-start: 3px; vertical-align: middle; }
+.probe-summary.tcp th:last-child { width: 24%; }
+.probe-summary.connectivity th:first-child { width: 42%; }
+.probe-summary.connectivity th:nth-child(2) { width: 24%; }
+.probe-summary .probe-profile { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 7px; }
+.probe-profile span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.probe-profile:hover { color: var(--focus); }
+.detail-result { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block: 3px 9px; }
+.probe-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--secondary); font-size: 11px; padding-block: 5px 8px; }
+
+@media (max-width: 650px) {
+  .release-toolbar, .probe-toolbar, .probe-meta, .release-notes { padding-inline: 12px; }
+  .release-scroll, .probe-report-scroll { margin-left: 12px; }
+  .probe-data th, .probe-data td, .release-table th, .release-table td { padding-inline: 4px; }
+  .probe-data.tcp-detail th:last-child { width: 18%; }
+  .probe-summary .status > i { display: none; }
+}
+@media (max-height: 530px) {
+  .release-scroll, .probe-report-scroll { height: min(280px, 48vh); }
+  .release-notes .callout { padding-block: 5px; }
+}

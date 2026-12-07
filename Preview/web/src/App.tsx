@@ -4,6 +4,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { sendToHost } from './contract';
 import { mock } from './mock';
+import { activeProbe } from './probe';
 import type { Page, Scenario, Tone } from './model';
 import { Components } from './pages/Components';
 import { Diagnostics } from './pages/Diagnostics';
@@ -51,6 +52,8 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
   const Screen = active.screen;
   const theme = state.general.theme === 'system' ? systemLight ? 'light' : 'dark' : state.general.theme;
   const activeIssue = state.zapret === 'error';
+  const run = activeProbe(state);
+  const buildKey = page === 'profiles' ? state.components.zapret.installation?.identity : '';
 
   useLayoutEffect(() => { currentPage.current = page; }, [page]);
 
@@ -76,7 +79,7 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
       if (message?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
       if (message?.type !== 'prepareRelease' || !Number.isInteger(message.request)) return;
       const snapshot = mock.getSnapshot();
-      const busy = snapshot.operation || snapshot.run?.status === 'running' || snapshot.diagnostic.busy;
+      const busy = snapshot.operation || activeProbe(snapshot) || snapshot.diagnostic.busy;
       if (dirty.current || busy || document.querySelector('dialog[open]')) {
         notify(dirty.current ? 'Сначала сохраните или отмените изменения.'
           : busy ? 'Дождитесь завершения операции или отмените её.'
@@ -132,6 +135,8 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
 
   const workspace = {
     state, navigate: switchPage, dispatch: (request: Parameters<typeof mock.dispatch>[0]) => mock.dispatch(request),
+    loadZapretReleases: (query: Parameters<typeof mock.loadZapretReleases>[0], signal: AbortSignal) =>
+      mock.loadZapretReleases(query, signal),
     dialog: setSheet, notify, registerDirty,
   };
 
@@ -162,7 +167,7 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
         </div>
       </aside>
       <div className="workspace">
-        <main key={page + '/' + reset} className={page === 'profiles' ? 'main table-main' : 'main scroll-main'}>
+        <main key={`${page}/${reset}/${buildKey ?? ''}`} className={page === 'profiles' ? 'main table-main' : 'main scroll-main'}>
           {page === 'profiles' ? <Screen /> : <ScrollArea label={active.label} className="page-scroll"><Screen /></ScrollArea>}
           {['telegram', 'network', 'settings'].includes(page) && <div id="form-footer" />}
         </main>
@@ -171,7 +176,7 @@ export function App({ initialPage = 'overview' }: { initialPage?: Page }) {
             {activeIssue ? 'Ошибка запуска' : state.zapret === 'stopped' ? 'Zapret остановлен' : 'Zapret работает'}
           </Status>
           <span className="status-message" role="status" data-tone={notice?.tone}>
-            {notice?.text ?? (state.run?.status === 'running' ? `Проверка · ${state.run.done} из ${state.run.ids.length}`
+            {notice?.text ?? (run ? `Проверка · ${run.done} из ${run.ids.length}`
               : state.operation ?? 'Демонстрационные данные')}
           </span>
         </footer>

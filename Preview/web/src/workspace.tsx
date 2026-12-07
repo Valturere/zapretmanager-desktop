@@ -1,6 +1,6 @@
 import { Copy } from 'lucide-react';
 import { createContext, useContext, useLayoutEffect, useState } from 'react';
-import type { BackendRequest } from './contract';
+import type { BackendRequest, PreviewAdapter } from './contract';
 import type { Page, Snapshot, Tone } from './model';
 import type { DialogSpec } from './ui/Dialog';
 import { Button } from './ui/primitives';
@@ -10,6 +10,7 @@ export interface Workspace {
   state: Snapshot;
   navigate: (page: Page) => void;
   dispatch: (request: BackendRequest) => void;
+  loadZapretReleases: PreviewAdapter['loadZapretReleases'];
   dialog: (spec: DialogSpec) => void;
   notify: (text: string, tone?: Tone) => void;
   registerDirty: (dirty: boolean) => void;

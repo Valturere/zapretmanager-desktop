@@ -19,8 +19,9 @@ export function Diagnostics() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
   const diagnostic = state.diagnostic;
-  const needsLaunchCheck = state.zapret === 'error' && !diagnostic.checks.some(item => item.name === launchProblem.name);
-  const visible = needsLaunchCheck && !diagnostic.busy ? [launchProblem, ...diagnostic.checks] : diagnostic.checks;
+  const problem = launchProblem(state);
+  const needsLaunchCheck = state.zapret === 'error' && !diagnostic.checks.some(item => item.name === problem.name);
+  const visible = needsLaunchCheck && !diagnostic.busy ? [problem, ...diagnostic.checks] : diagnostic.checks;
   const warnings = visible.filter(check => check.tone !== 'ok');
   const passed = visible.filter(check => check.tone === 'ok');
   const errors = warnings.filter(check => check.tone === 'error').length;

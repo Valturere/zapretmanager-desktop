@@ -6,7 +6,7 @@ import { IconButton } from './primitives';
 export interface DialogSpec {
   title: string;
   description?: string;
-  wide?: boolean;
+  wide?: boolean | 'report';
   dismiss?: () => boolean;
   body?: (close: () => void) => ReactNode;
 }
@@ -29,7 +29,7 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
     };
   }, []);
 
-  return <dialog ref={ref} className={spec.wide ? 'dialog wide' : 'dialog'} aria-labelledby={title}
+  return <dialog ref={ref} className={`dialog${spec.wide ? ' wide' : ''}${spec.wide === 'report' ? ' report-dialog' : ''}`} aria-labelledby={title}
     aria-describedby={spec.description ? description : undefined}
     onCancel={event => { event.preventDefault(); dismiss(); }}>
     <header className="dialog-heading">

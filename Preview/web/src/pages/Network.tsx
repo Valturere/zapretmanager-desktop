@@ -42,9 +42,11 @@ export function Network() {
   const { state, dispatch } = ctx;
   const { draft, dirty, set, setDraft, reset, save } = useDraft(state.network, payload => dispatch({ operation: 'saveNetwork', payload }));
   const custom = draft.dns === 'custom';
-  const compatible = state.components.zapret.installed?.startsWith('2.') ?? false;
-  const tcp = draft.game === 'all' || draft.game === 'tcp';
-  const udp = draft.game === 'all' || draft.game === 'udp';
+  const capabilities = state.components.zapret.installation?.engine.capabilities;
+  const compatible = !!capabilities?.youtubeWs;
+  const advanced = !!capabilities?.advancedGameFilter;
+  const tcp = advanced && (draft.game === 'all' || draft.game === 'tcp');
+  const udp = advanced && (draft.game === 'all' || draft.game === 'udp');
   const primaryError = custom && !validAddress(draft.primary) && 'Укажите корректный IPv4 или IPv6.';
   const secondaryError = custom && !!draft.secondary && !validAddress(draft.secondary) && 'Укажите корректный IPv4 или IPv6.';
   const dohError = custom && draft.doh && !URL.canParse(draft.dohUrl) && 'Укажите полный HTTPS-адрес.';
@@ -99,7 +101,7 @@ export function Network() {
         onClick={() => setDraft(value => ({ ...value, tcpPorts: defaultPorts, udpPorts: defaultPorts }))}>Восстановить порты</Button></Setting>}
     </Section>
     <Section title="YouTube WS" hint="Может улучшить загрузку видео и снизить скорость соединения.">
-      <Setting label="Режим обработки YouTube" hint={compatible ? 'Доступен для текущего поколения.' : 'В этом сценарии требуется Zapret 2.x.'}>
+      <Setting label="Режим обработки YouTube" hint={compatible ? undefined : 'Текущая сборка не поддерживает YouTube WS.'}>
         <Select label="Режим YouTube WS" value={draft.youtube} options={ws} disabled={!compatible} onChange={value => set('youtube', value)} />
       </Setting>
     </Section>
@@ -107,8 +109,8 @@ export function Network() {
       <Setting label="Discord UDP" hint={`Сохранён: ${state.network.discordFake}`}>
         <Select label="Файл Discord UDP" value={draft.discordFake} options={fakes('discord')} onChange={value => set('discordFake', value)} />
       </Setting>
-      <Setting label="GameFilter UDP" hint={`Сохранён: ${state.network.gameFake}`}>
-        <Select label="Файл GameFilter UDP" value={draft.gameFake} options={fakes('game')} onChange={value => set('gameFake', value)} />
+      <Setting label="GameFilter UDP" hint={advanced ? `Сохранён: ${state.network.gameFake}` : 'Расширенные параметры недоступны для текущей сборки.'}>
+        <Select label="Файл GameFilter UDP" value={draft.gameFake} options={fakes('game')} disabled={!advanced} onChange={value => set('gameFake', value)} />
       </Setting>
       <Setting label="Стандартные файлы"><Button icon={RotateCcw} onClick={() => setDraft(value => ({
         ...value, discordFake: networkDefaults.discordFake, gameFake: networkDefaults.gameFake,

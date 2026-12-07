@@ -1,10 +1,9 @@
 import { ChevronRight, FileCode2 } from 'lucide-react';
 import type { MouseEvent } from 'react';
-import { resultLabels } from '../mock';
+import { missing, resultLabels, resultTones, standardSummary, tcpStatuses, tcpSummary } from '../probe';
 import type { CheckResult, ConfigProfile, Mode } from '../model';
 import { Checkbox, IconButton, SortHeader, Status } from '../ui/primitives';
 import { ScrollArea } from '../ui/ScrollArea';
-import { resultTones } from './ProfileDetails';
 
 export type SortField = 'name' | 'status' | 'checked' | 'latency';
 export type Sort = { field: SortField; reverse: boolean };
@@ -20,16 +19,16 @@ export function ProfileTable({ rows, results, selection, selected, running, mode
       onClick={() => onSort(field)}>{text}</SortHeader>;
   }
   return <ScrollArea label="Список конфигов" className="config-scroll">
-    <table className="config-table" aria-label="Результаты проверки конфигов">
+    <table className="config-table" data-mode={mode} aria-label="Результаты проверки конфигов">
       <colgroup><col className="check-col" /><col /><col className="status-col" />
-        <col className="coverage-col" /><col className="latency-col" /><col className="details-col" /></colgroup>
+        <col className="coverage-col" />{mode !== 'tcp' && <col className="latency-col" />}<col className="details-col" /></colgroup>
       <thead><tr>
         <th scope="col"><Checkbox label="Выбрать все видимые профили" checked={!!rows.length && count === rows.length ? true : count ? 'mixed' : false}
           disabled={!rows.length} onChange={onAll} /></th>
         {header('name', 'Профиль')}
         {header('status', 'Результат')}
-        {header('checked', mode === 'tcp' ? 'OK / Blocked / Fail / N/A' : 'Цели', 'metric')}
-        {header('latency', 'Задержка', 'metric')}
+        {header('checked', mode === 'tcp' ? 'OK / Blocked / Fail / Unsup' : 'Доступно', 'metric coverage-cell')}
+        {mode !== 'tcp' && header('latency', 'Отклик HTTP', 'metric latency-cell')}
         <th scope="col"><span className="sr-only">Действия</span></th>
       </tr></thead>
       <tbody>{rows.map(profile => {
@@ -37,7 +36,8 @@ export function ProfileTable({ rows, results, selection, selected, running, mode
         const isSelected = selection.has(profile.id);
         const active = selected === profile.id;
         const status = result?.status ?? 'pending';
-        const tcp = result?.counts;
+        const tcp = tcpSummary(result);
+        const standard = standardSummary(result);
         return <tr key={profile.id} data-selected={isSelected}
           onClick={event => onSelect(profile.id, event)} onDoubleClick={() => onDetails(profile)}>
           <td><Checkbox label={'Выбрать ' + profile.name} checked={isSelected} onChange={event => {
@@ -46,15 +46,15 @@ export function ProfileTable({ rows, results, selection, selected, running, mode
           <th scope="row"><button type="button" className="profile-link" title={profile.name}
             aria-pressed={isSelected} onClick={event => { event.stopPropagation(); onSelect(profile.id, event); }}>
             <FileCode2 size={16} aria-hidden />
-            <span className="profile-name">{profile.name}<small>{profile.family === '2' ? 'Lua' : 'BAT'}</small></span>
+            <span className="profile-name">{profile.name}<small>{profile.format}</small></span>
             {active && <span className="active-tag" title={running ? 'Активный профиль' : 'Выбранный профиль'}>
               {running ? 'Активный' : 'Выбран'}
             </span>}
           </button></th>
           <td><Status tone={resultTones[status]}>{resultLabels[status]}</Status></td>
-          <td className="mono metric">{mode === 'tcp' ? tcp ? [tcp.OK, tcp.Blocked, tcp.Fail, tcp.Unsupported].join(' / ') : '—'
-            : result?.targets.length ? `${result.checked} / ${result.total}` : '—'}</td>
-          <td className="mono metric">{result?.latency == null ? '—' : `${result.latency} мс`}</td>
+          <td className="mono metric coverage-cell">{mode === 'tcp' ? tcp ? tcpStatuses.map(status => tcp[status]).join(' / ') : missing
+            : standard ? `${standard.passed} / ${standard.total}` : missing}</td>
+          {mode !== 'tcp' && <td className="mono metric latency-cell">{standard?.latency == null ? missing : `${standard.latency} мс`}</td>}
           <td className="details-cell"><IconButton kind="quiet" label={'Подробности · ' + profile.name}
             icon={ChevronRight} onClick={event => { event.stopPropagation(); onDetails(profile); }} /></td>
         </tr>;

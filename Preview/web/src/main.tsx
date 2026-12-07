@@ -5,6 +5,7 @@ import './styles/theme.css';
 import './styles/controls.css';
 import './styles/layout.css';
 import './styles/pages.css';
+import './styles/reports.css';
 
 const resume = window.previewResume;
 delete window.previewResume;
