@@ -1,9 +1,10 @@
 import { ArrowDownToLine, BookOpen, Copy, Eye, EyeOff, FileText, FolderOpen, Play, RotateCw, Send, Square, WandSparkles } from 'lucide-react';
 import { useState } from 'react';
+import type { CloudflareTestResponse } from '../contract';
 import { sendToHost } from '../contract';
 import { telegramDefaults } from '../demo';
 import { Button, Callout, IconButton, Input, PageHeader, Section, Setting, Status, Switch } from '../ui/primitives';
-import { copyText, openReport, useDraft, useWorkspace } from '../workspace';
+import { confirm, copyText, openReport, useDraft, useWorkspace } from '../workspace';
 import { FormActions, integerError, TextLines } from './form-parts';
 
 export function Telegram() {
@@ -22,8 +23,11 @@ export function Telegram() {
   const logError = integerError(draft.logSize, 1, 1000);
   const h2Disabled = !draft.cloudflare || draft.noSecure || (!ctx.preview && draft.forceTestDc);
   const host = ['0.0.0.0', '::', '[::]'].includes(state.telegram.host) ? '127.0.0.1' : state.telegram.host;
+  const cleanSecret = state.telegram.secret.trim().toLowerCase();
   const proxyLink = 'tg://proxy?' + new URLSearchParams({
-    server: ctx.preview ? 'preview.invalid' : host, port: state.telegram.port, secret: state.telegram.secret,
+    server: ctx.preview ? 'preview.invalid' : host,
+    port: state.telegram.port,
+    secret: ctx.preview ? state.telegram.secret : (cleanSecret.startsWith('dd') ? cleanSecret : 'dd' + cleanSecret),
   });
 
   function proxyAction(action: 'start' | 'stop' | 'restart') {
@@ -35,6 +39,43 @@ export function Telegram() {
     set('secret', Array.from(bytes, value => value.toString(16).padStart(2, '0')).join(''));
   }
 
+  async function openTelegramLog() {
+    if (ctx.preview) {
+      openReport(ctx, 'Журнал TG WS Proxy', `TG WS Proxy · демонстрационный журнал\n\n${state.logs.join('\n')}`);
+      return;
+    }
+    try {
+      const content = ctx.readTelegramLog ? await ctx.readTelegramLog() : '';
+      openReport(ctx, 'Журнал TG WS Proxy', content || 'Журнал TG WS Proxy пуст.');
+    } catch (error) {
+      ctx.notify(error instanceof Error ? error.message : 'Не удалось открыть журнал TG WS Proxy.', 'error');
+    }
+  }
+
+  function runAutoSetup() {
+    if (ctx.preview) {
+      setDraft({ ...telegramDefaults });
+      return;
+    }
+    confirm(ctx, 'Выполнить автонастройку TG WS Proxy?',
+      'При необходимости будет установлен или обновлён TG WS Proxy, сохранены настройки (существующий корректный Secret сохранится), запущен прокси и открыта ссылка добавления в Telegram.',
+      'Выполнить автонастройку', () => dispatch({ operation: 'autoTelegram', payload: draft }));
+  }
+
+  async function testCloudflare() {
+    const domains = [...draft.domains.split(/[,\n]+/), draft.worker].map(value => value.trim()).filter(Boolean);
+    if (ctx.preview || !ctx.invoke) {
+      dispatch({ operation: 'testCloudflare', payload: { domains } });
+      return;
+    }
+    try {
+      const result = await ctx.invoke<CloudflareTestResponse>({ operation: 'testCloudflare', payload: { domains } });
+      if (result?.reportText) openReport(ctx, 'Проверка маршрутов Cloudflare', result.reportText);
+    } catch {
+      // Notice already emitted by adapter.invoke
+    }
+  }
+
   function showConnection() {
     ctx.dialog({
       title: 'Добавление прокси в Telegram',
@@ -42,6 +83,7 @@ export function Telegram() {
       body: close => <>
         <div className="dialog-content"><code className="wrapping-code">{proxyLink}</code></div>
         <footer className="dialog-actions"><Button onClick={close}>Закрыть</Button>
+          {!ctx.preview && <Button icon={Send} onClick={() => { close(); dispatch({ operation: 'openTelegramLink', payload: {} }); }}>Открыть в Telegram</Button>}
           <Button kind="primary" icon={Copy} onClick={() => void copyText(proxyLink, ctx.notify)}>Копировать ссылку</Button></footer>
       </>,
     });
@@ -49,8 +91,7 @@ export function Telegram() {
 
   return <div className="page settings-page">
     <PageHeader title="Telegram" description="Управляйте TG WS Proxy и параметрами подключения Telegram.">
-      {ctx.preview && <Button icon={FileText} onClick={() => openReport(ctx, 'Журнал TG WS Proxy',
-        `TG WS Proxy · демонстрационный журнал\n\n${state.logs.join('\n')}`)}>Журнал</Button>}
+      <Button icon={FileText} disabled={!ctx.preview && !installed} onClick={() => void openTelegramLog()}>Журнал</Button>
     </PageHeader>
     <div className="service-banner">
       <div className="service-icon"><Send size={20} aria-hidden /></div>
@@ -65,9 +106,9 @@ export function Telegram() {
       </div>
     </div>
     <Section title="Подключение">
-      {ctx.preview && <Setting label="Быстрая настройка" hint="Заполняет форму демонстрационными значениями.">
-        <Button icon={WandSparkles} onClick={() => setDraft({ ...telegramDefaults })}>Автонастройка</Button>
-      </Setting>}
+      <Setting label="Быстрая настройка" hint={ctx.preview ? 'Заполняет форму демонстрационными значениями.' : 'Устанавливает при необходимости, сохраняет настройки, запускает прокси и открывает ссылку в Telegram.'}>
+        <Button icon={WandSparkles} disabled={operation} onClick={runAutoSetup}>Автонастройка</Button>
+      </Setting>
       <div className="field-pair">
         <Setting label="Host"><Input label="Host" value={draft.host} error={hostError} onChange={event => set('host', event.target.value)} /></Setting>
         <Setting label="Port"><Input label="Port" inputMode="numeric" value={draft.port} error={portError} onChange={event => set('port', event.target.value)} /></Setting>
@@ -122,8 +163,7 @@ export function Telegram() {
       {draft.noSecure && (draft.cloudflare || draft.workerEnabled) && <Callout>Соединение с Cloudflare не шифруется. HTTP/2 для медиа недоступен.</Callout>}
       <Setting label="Проверка маршрута"><div className="actions">
         <Button icon={BookOpen} onClick={() => sendToHost({ type: 'openLink', id: 'guide' })}>Инструкция</Button>
-        {ctx.preview && <Button disabled={!draft.cloudflare || operation} onClick={() => dispatch({ operation: 'testCloudflare',
-          payload: { domains: [...draft.domains.split(/[,\n]+/), draft.worker].map(value => value.trim()).filter(Boolean) } })}>Проверить</Button>}
+        <Button disabled={(!draft.cloudflare && !draft.workerEnabled) || operation} onClick={() => void testCloudflare()}>Проверить</Button>
       </div></Setting>
     </Section>
     <Section title="Дополнительные параметры" collapsible>
@@ -139,7 +179,9 @@ export function Telegram() {
       <Setting label="Автоматически проверять обновления"><Switch label="Проверять обновления TG WS Proxy"
         checked={draft.checkUpdates} onChange={value => set('checkUpdates', value)} /></Setting>
       <Setting label="Обслуживание"><div className="actions">
-        <Button icon={FolderOpen} onClick={() => openReport(ctx, 'Папка TG WS Proxy', state.components.telegram.path)}>Папка</Button>
+        <Button icon={FolderOpen} disabled={!ctx.preview && !installed} onClick={() => ctx.preview
+          ? openReport(ctx, 'Папка TG WS Proxy', state.components.telegram.path)
+          : dispatch({ operation: 'openFolder', payload: { id: 'telegram' } })}>Папка</Button>
         <Button onClick={() => ctx.navigate('components')}>Обновления</Button>
       </div></Setting>
     </Section>

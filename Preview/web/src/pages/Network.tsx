@@ -1,10 +1,11 @@
 import { Pencil, RotateCcw } from 'lucide-react';
+import type { MaintenanceTool, RestartRequiredResponse } from '../contract';
 import { defaultPorts, listNames, networkDefaults } from '../demo';
 import { editList } from '../list-editor';
 import type { ListId } from '../model';
 import { Button, Input, PageHeader, Section, Setting, Status, Switch } from '../ui/primitives';
 import { Select } from '../ui/Select';
-import { confirm, useDraft, useWorkspace } from '../workspace';
+import { confirm, promptRestartZapret, useDraft, useWorkspace } from '../workspace';
 import { FormActions } from './form-parts';
 
 const dns = [
@@ -42,7 +43,35 @@ export function Network() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
   const installed = !!state.components.zapret.installation;
-  const { draft, dirty, set, setDraft, reset, save } = useDraft(state.network, payload => dispatch({ operation: 'saveNetwork', payload }));
+  async function persistNetwork(payload: typeof state.network) {
+    if (ctx.preview || !ctx.invoke) {
+      dispatch({ operation: 'saveNetwork', payload });
+      return;
+    }
+    try {
+      const response = await ctx.invoke<RestartRequiredResponse | null>({ operation: 'saveNetwork', payload });
+      if (response?.restartRequired) {
+        promptRestartZapret(ctx, 'Сетевые параметры сохранены. Чтобы новые правила начали действовать, перезапустите работающий Zapret.');
+      }
+    } catch {
+      // Notice already emitted by adapter.invoke
+    }
+  }
+  async function runNetworkMaintenance(tool: MaintenanceTool) {
+    if (ctx.preview || !ctx.invoke) {
+      dispatch({ operation: 'maintenance', payload: { tool } });
+      return;
+    }
+    try {
+      const response = await ctx.invoke<RestartRequiredResponse | null>({ operation: 'maintenance', payload: { tool } });
+      if (response?.restartRequired) {
+        promptRestartZapret(ctx, 'Файлы обновлены. Чтобы изменения применились, перезапустите работающий Zapret.');
+      }
+    } catch {
+      // Notice already emitted by adapter.invoke
+    }
+  }
+  const { draft, dirty, set, setDraft, reset, save } = useDraft(state.network, payload => { void persistNetwork(payload); });
   const custom = draft.dns === 'custom';
   const capabilities = state.components.zapret.installation?.engine.capabilities;
   const compatible = !!capabilities?.youtubeWs;
@@ -86,7 +115,7 @@ export function Network() {
         <div className="actions">
           <Button icon={Pencil} disabled={!ctx.preview && !installed} onClick={edit('ipset')}>Редактировать</Button>
           <Button icon={RotateCcw} disabled={!!state.operation || (!ctx.preview && !installed)}
-            onClick={() => dispatch({ operation: 'maintenance', payload: { tool: 'ipset' } })}>Обновить</Button>
+            onClick={() => void runNetworkMaintenance('ipset')}>Обновить</Button>
         </div>
       </Setting>
       <Setting label="Автообновление IPSet" hint="Проверять список при запуске.">
@@ -95,7 +124,7 @@ export function Network() {
       <Setting label="Восстановление списка" hint={ctx.preview ? 'Заменяет текущий демонстрационный список стандартным.' : undefined}>
         <Button disabled={!!state.operation || (!ctx.preview && !installed)} onClick={() => confirm(ctx, 'Восстановить стандартный IPSet?',
           'Изменения текущего списка будут заменены списком Flowseal.', 'Восстановить',
-          () => dispatch({ operation: 'maintenance', payload: { tool: 'restoreIpSet' } }), true)}>Восстановить IPSet</Button>
+          () => void runNetworkMaintenance('restoreIpSet'), true)}>Восстановить IPSet</Button>
       </Setting>
     </Section>
     <Section title="Игровой режим" hint="GameFilter применяется к выбранным протоколам и диапазонам портов.">
@@ -130,7 +159,7 @@ export function Network() {
           ...value, discordFake: networkDefaults.discordFake, gameFake: networkDefaults.gameFake,
         }));
         else confirm(ctx, 'Восстановить файлы Flowseal?', 'Текущие файлы Active Fakes будут заменены исходными.', 'Восстановить',
-          () => dispatch({ operation: 'maintenance', payload: { tool: 'restoreFakes' } }), true);
+          () => void runNetworkMaintenance('restoreFakes'), true);
       }}>Восстановить файлы</Button></Setting>
     </Section>
     <Section title="Списки" hint="Цели проверок, домены и пользовательские исключения." collapsible>

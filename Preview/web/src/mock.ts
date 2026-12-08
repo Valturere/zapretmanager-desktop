@@ -156,7 +156,7 @@ class MockAdapter implements WorkspaceAdapter {
     const previous = action === 'remove' ? null : installed !== item.installed ? item.installed : item.previous;
     const verbs: Record<ComponentAction, string> = {
       install: 'установлен', update: 'обновлён', reinstall: 'переустановлен',
-      rollback: 'возвращён к предыдущей версии', remove: 'удалён', attach: 'подключён',
+      rollback: 'возвращён к предыдущей версии', remove: 'удалён', attach: 'подключён', discover: 'найден',
     };
     this.operation(`${name} · изменение версии`, () => {
       this.set({
@@ -215,8 +215,12 @@ class MockAdapter implements WorkspaceAdapter {
         : action === 'reinstall' ? catalog.find(item => item.version === current?.version) : zapret.available;
     if (action === 'update' && (!current || !release || !isNewer(release.version, current.version))) return;
     if (action === 'rollback' && !zapret.backup) return;
-    if (!['rollback', 'remove'].includes(action) && (!release?.compatibility.supported || !release.archive)) {
+    if (!['rollback', 'remove', 'discover'].includes(action) && (!release?.compatibility.supported || !release.archive)) {
       this.notify(action === 'attach' ? 'Демонстрационная сборка в этой папке не найдена.' : 'Для выбранного релиза нет совместимого архива.', 'error');
+      return;
+    }
+    if (action === 'discover') {
+      this.notify('Демонстрационная сборка уже подключена.');
       return;
     }
     const fails = this.state.catalogMode === 'install-error' && action !== 'rollback' && action !== 'remove' && action !== 'attach';
@@ -287,6 +291,22 @@ class MockAdapter implements WorkspaceAdapter {
           this.notify('Zapret остановлен', 'muted', true);
         });
         break;
+      case 'restartZapret':
+        this.start(this.state.activeProfile);
+        break;
+      case 'saveTargetGroups':
+        this.notify('Группы целей сохранены');
+        break;
+      case 'autoTelegram':
+        this.set({ telegram: request.payload, telegramRunning: true });
+        this.notify('Автонастройка Telegram завершена', 'ok', true);
+        break;
+      case 'openTelegramLink':
+        this.notify('Ссылка tg://proxy открыта');
+        break;
+      case 'openFolder':
+        this.notify('Папка компонента открыта');
+        break;
       case 'selectProfile': this.set({ activeProfile: request.payload.id }); break;
       case 'setService':
         if (request.payload.enabled && (activeProbe(this.state) || !this.state.components.zapret.installation?.profiles.some(
@@ -342,10 +362,14 @@ class MockAdapter implements WorkspaceAdapter {
         this.notify('Изменения списка сохранены');
         break;
       case 'maintenance': {
-        const labels = {
+        const labels: Record<string, string> = {
           hosts: 'Файл hosts обновлён', discord: 'Демонстрационный кэш Discord очищен',
           ipset: 'Список IPSet обновлён', restoreIpSet: 'Стандартный список IPSet восстановлен',
           restoreFakes: 'Стандартные файлы восстановлены',
+          fixTcpTimestamps: 'TCP Timestamps включены',
+          removeStaleWinDivert: 'Остаточный драйвер WinDivert очищен',
+          removeConflictingServices: 'Конфликтующие службы остановлены',
+          recoverIpSet: 'Список IPSet восстановлен',
         };
         this.operation('Обслуживание', () => {
           if (request.payload.tool === 'ipset' || request.payload.tool === 'restoreIpSet') {
@@ -355,7 +379,7 @@ class MockAdapter implements WorkspaceAdapter {
           if (request.payload.tool === 'hosts') {
             this.set({ lists: { ...this.state.lists, hosts: makeScenario('first').lists.hosts } });
           }
-          this.notify(labels[request.payload.tool], 'ok', true);
+          this.notify(labels[request.payload.tool] ?? 'Операция выполнена', 'ok', true);
         });
         break;
       }

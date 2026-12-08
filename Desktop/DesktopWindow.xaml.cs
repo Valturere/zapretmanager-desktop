@@ -73,6 +73,12 @@ public partial class DesktopWindow : Window
         _session = new DesktopSession(isolatedDirectory is null ? new AppSettingsService() : new AppSettingsService(isolatedDirectory),
             isolatedDirectory is not null);
         _session.Changed += SendSnapshot;
+        _session.IsWindowVisibleProvider = () => IsVisible;
+        _session.ShutdownRequested += () => Dispatcher.Invoke(() =>
+        {
+            _quit = true;
+            Close();
+        });
         _session.Initialize();
         if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && isolatedDirectory is null)
         {
@@ -85,8 +91,8 @@ public partial class DesktopWindow : Window
 
         _icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
         var trayMenu = new Forms.ContextMenuStrip();
-        trayMenu.Items.Add("Открыть ZapretManager", null, (_, _) => Dispatcher.Invoke(BringToFront));
-        trayMenu.Items.Add("Выход", null, (_, _) => Dispatcher.Invoke(RequestExit));
+        trayMenu.Opening += (_, _) => RebuildTrayMenu(trayMenu);
+        RebuildTrayMenu(trayMenu);
         _tray = new Forms.NotifyIcon
         {
             Icon = _icon ?? System.Drawing.SystemIcons.Application,
@@ -95,8 +101,14 @@ public partial class DesktopWindow : Window
             Visible = true
         };
         _tray.DoubleClick += (_, _) => Dispatcher.Invoke(BringToFront);
-        _session.UpdateAvailable += version => _tray.ShowBalloonTip(5000, "ZapretManager",
-            $"Доступен Zapret {version}.", Forms.ToolTipIcon.Info);
+        _tray.MouseUp += (_, args) =>
+        {
+            if (args.Button == Forms.MouseButtons.Left)
+            {
+                Dispatcher.Invoke(BringToFront);
+            }
+        };
+        _session.UpdateAvailable += message => _tray.ShowBalloonTip(5000, "ZapretManager", message, Forms.ToolTipIcon.Info);
         _scheduledUpdates.Tick += async (_, _) =>
         {
             if (_activeOperation is not null || _checkingInBackground || !_session.ShouldCheckAutomatically) return;
@@ -341,8 +353,8 @@ public partial class DesktopWindow : Window
             Send(web, new Response("response", id, stopped, null, stopped ? null : "Проверка не запущена."));
             return;
         }
-        var catalog = operation == "loadZapretReleases";
-        if ((!catalog && (_activeOperation is not null || _checkingInBackground)) || _requests.Count >= 8)
+        var nonBlocking = operation is "loadZapretReleases" or "readList" or "readTelegramLog" or "openFolder" or "openTelegramLink";
+        if ((!nonBlocking && (_activeOperation is not null || _checkingInBackground)) || _requests.Count >= 8)
         {
             Send(web, new Response("response", id, false, null, "Дождитесь завершения текущей операции."));
             return;
@@ -352,7 +364,7 @@ public partial class DesktopWindow : Window
         _requests.Add(id, cancellation);
         try
         {
-            if (!catalog)
+            if (!nonBlocking)
             {
                 _activeOperation = id;
                 _activeName = operation;
@@ -360,10 +372,21 @@ public partial class DesktopWindow : Window
                 {
                     "startZapret" => "Запуск Zapret",
                     "stopZapret" => "Остановка Zapret",
+                    "restartZapret" => "Перезапуск Zapret",
+                    "setService" => "Настройка службы Windows",
                     "checkUpdates" => "Проверка обновлений",
                     "runDiagnostics" => "Диагностика",
                     "runProbe" => "Проверка профилей",
                     "zapretVersion" => "Подготовка сборки Zapret",
+                    "component" => "Обслуживание компонента",
+                    "telegram" => "Управление TG WS Proxy",
+                    "autoTelegram" => "Автонастройка TG WS Proxy",
+                    "testCloudflare" => "Проверка маршрутов Cloudflare",
+                    "saveNetwork" => "Сохранение сетевых параметров",
+                    "saveSettings" => "Сохранение настроек",
+                    "saveTelegram" => "Сохранение настроек TG WS Proxy",
+                    "saveTargetGroups" => "Сохранение групп целей",
+                    "maintenance" => "Выполнение обслуживания",
                     _ => "Выполняется операция"
                 };
                 SendSnapshot();
@@ -388,7 +411,7 @@ public partial class DesktopWindow : Window
         finally
         {
             _requests.Remove(id);
-            if (!catalog)
+            if (!nonBlocking)
             {
                 _activeOperation = null;
                 _activeName = null;
@@ -437,6 +460,144 @@ public partial class DesktopWindow : Window
         ShowInTaskbar = false;
         _poll.Stop();
         DisposeBrowser();
+    }
+
+    private void RebuildTrayMenu(Forms.ContextMenuStrip menu)
+    {
+        menu.Items.Clear();
+        var state = _session.GetTrayState();
+        var busy = _activeOperation is not null || _checkingInBackground;
+
+        menu.Items.Add("Открыть ZapretManager", null, (_, _) => Dispatcher.Invoke(BringToFront));
+        menu.Items.Add(new Forms.ToolStripSeparator());
+
+        if (state.HasInstallation)
+        {
+            var profileLabel = string.IsNullOrWhiteSpace(state.SelectedProfileName) ? string.Empty : $" ({state.SelectedProfileName})";
+            var zapretItem = new Forms.ToolStripMenuItem(state.ZapretRunning ? "Остановить Zapret" : $"Запустить Zapret{profileLabel}")
+            {
+                Enabled = !busy && !state.Isolated && (state.ZapretRunning || !string.IsNullOrWhiteSpace(state.SelectedProfileName))
+            };
+            zapretItem.Click += (_, _) => _ = RunTrayActionAsync("Управление Zapret", _session.ToggleZapretFromTrayAsync);
+            menu.Items.Add(zapretItem);
+
+            var serviceProfile = state.ServiceInstalled
+                ? (state.ServiceProfileName ?? state.SelectedProfileName ?? "Zapret")
+                : (state.SelectedProfileName ?? "Zapret");
+            var serviceItem = new Forms.ToolStripMenuItem(state.ServiceInstalled
+                ? $"Удалить службу: {serviceProfile}"
+                : $"Установить службу: {serviceProfile}")
+            {
+                Enabled = !busy && !state.Isolated && (state.ServiceInstalled || !string.IsNullOrWhiteSpace(state.SelectedProfileName))
+            };
+            serviceItem.Click += (_, _) =>
+            {
+                var prompt = state.ServiceInstalled
+                    ? $"Удалить службу Windows «zapret» ({serviceProfile})?"
+                    : $"Установить и запустить службу Windows «zapret» с профилем «{serviceProfile}»?";
+                if (System.Windows.MessageBox.Show(prompt, "ZapretManager", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                {
+                    return;
+                }
+
+                _ = RunTrayActionAsync("Настройка службы Windows", _ => _session.ToggleServiceFromTrayAsync());
+            };
+            menu.Items.Add(serviceItem);
+
+            var gameItem = new Forms.ToolStripMenuItem(state.GameModeEnabled ? "Выключить игровой режим" : "Включить игровой режим")
+            {
+                Enabled = !busy && !state.Isolated
+            };
+            gameItem.Click += (_, _) => _ = RunTrayActionAsync("Игровой режим", _session.ToggleGameModeFromTrayAsync);
+            menu.Items.Add(gameItem);
+        }
+
+        if (state.TelegramInstalled)
+        {
+            var tgItem = new Forms.ToolStripMenuItem(state.TelegramRunning ? "Остановить TG WS Proxy" : "Запустить TG WS Proxy")
+            {
+                Enabled = !busy && !state.Isolated
+            };
+            tgItem.Click += (_, _) => _ = RunTrayActionAsync("Управление TG WS Proxy", _session.ToggleTelegramFromTrayAsync);
+            menu.Items.Add(tgItem);
+        }
+
+        if (!state.Isolated)
+        {
+            var dnsMenu = new Forms.ToolStripMenuItem("DNS") { Enabled = !busy };
+            var dnsEntries = new List<(string Key, string Label)>
+            {
+                (DnsService.SystemProfileKey, "Системный (DHCP)"),
+                ("xbox", "XBOX DNS"),
+                ("cloudflare", "Cloudflare DNS"),
+                ("google", "Google DNS"),
+                ("quad9", "Quad9 DNS")
+            };
+            if (state.HasCustomDns)
+            {
+                dnsEntries.Add((DnsService.CustomProfileKey, "Пользовательский DNS"));
+            }
+
+            foreach (var (key, label) in dnsEntries)
+            {
+                var dnsItem = new Forms.ToolStripMenuItem(label)
+                {
+                    Checked = string.Equals(state.CurrentDnsProfileKey, key, StringComparison.OrdinalIgnoreCase)
+                };
+                var capturedKey = key;
+                dnsItem.Click += (_, _) => _ = RunTrayActionAsync("Применение DNS", token => _session.ApplyDnsFromTrayAsync(capturedKey, token));
+                dnsMenu.DropDownItems.Add(dnsItem);
+            }
+
+            menu.Items.Add(dnsMenu);
+
+            var updateItem = new Forms.ToolStripMenuItem("Проверить обновления") { Enabled = !busy };
+            updateItem.Click += (_, _) => _ = RunTrayActionAsync("Проверка обновлений", async token =>
+            {
+                var summary = await _session.CheckUpdatesFromTrayAsync(token);
+                _tray.ShowBalloonTip(5000, "ZapretManager", summary, Forms.ToolTipIcon.Info);
+            });
+            menu.Items.Add(updateItem);
+        }
+
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        var exitItem = new Forms.ToolStripMenuItem("Выход") { Enabled = !busy };
+        exitItem.Click += (_, _) => Dispatcher.Invoke(RequestExit);
+        menu.Items.Add(exitItem);
+    }
+
+    private async Task RunTrayActionAsync(string label, Func<CancellationToken, Task> action)
+    {
+        if (_activeOperation is not null || _checkingInBackground || _closing)
+        {
+            _tray.ShowBalloonTip(4000, "ZapretManager", "Дождитесь завершения текущей операции.", Forms.ToolTipIcon.Info);
+            return;
+        }
+
+        var id = Guid.NewGuid();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+        _requests.Add(id, cancellation);
+        _activeOperation = id;
+        _activeName = "tray";
+        _session.Operation = label;
+        SendSnapshot();
+        try
+        {
+            await action(cancellation.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _tray.ShowBalloonTip(5000, "ZapretManager", ex.Message, Forms.ToolTipIcon.Warning);
+        }
+        finally
+        {
+            _requests.Remove(id);
+            _activeOperation = null;
+            _activeName = null;
+            _session.Operation = null;
+            _session.RefreshRuntime();
+            SendSnapshot();
+        }
     }
 
     private void RequestExit()

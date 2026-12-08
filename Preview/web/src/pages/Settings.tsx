@@ -8,12 +8,13 @@ import type { Workspace } from '../workspace';
 import { FormActions } from './form-parts';
 
 export function about(workspace: Workspace) {
+  const version = workspace.state.components.manager.installed || '2.0';
   workspace.dialog({
     title: 'О ZapretManager',
-    description: workspace.preview ? 'ZapretManager 2.0 Preview · интерактивный прототип интерфейса.' : undefined,
+    description: workspace.preview ? 'ZapretManager 2.0 Preview · интерактивный прототип интерфейса.' : `Версия ${version}`,
     body: close => <>
       <div className="dialog-content about-content"><div className="service-icon"><Zap size={22} aria-hidden /></div>
-        <div><strong>ZapretManager</strong><p className="muted">React · TypeScript · WebView2 · .NET 10</p></div></div>
+        <div><strong>ZapretManager {version}</strong><p className="muted">React · TypeScript · WebView2 · .NET 10</p></div></div>
       <footer className="dialog-actions">
         <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
         <Button icon={ArrowUpRight} onClick={() => sendToHost({ type: 'openLink', id: 'license' })}>Лицензия</Button>

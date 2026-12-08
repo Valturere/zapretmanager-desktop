@@ -136,8 +136,9 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
   }
 
   const workspace = {
-    state, preview, navigate: switchPage, dispatch: adapter.dispatch, loadZapretReleases: adapter.loadZapretReleases,
-    readList: adapter.readList, writeList: adapter.writeList,
+    state, preview, navigate: switchPage, dispatch: adapter.dispatch, invoke: adapter.invoke,
+    loadZapretReleases: adapter.loadZapretReleases,
+    readList: adapter.readList, writeList: adapter.writeList, readTelegramLog: adapter.readTelegramLog,
     dialog: setSheet, notify, registerDirty,
   };
 
@@ -164,7 +165,7 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
           {preview && <><div className="preview-label"><FlaskConical size={14} aria-hidden /><span>Демо-сценарий</span></div>
           <Select label="Демо-сценарий" className="scenario-select" value={state.scenario} options={scenarios}
             onChange={value => switchScenario(value as Scenario)} /></>}
-          <div className="sidebar-meta"><span>Версия 2.0</span><IconButton label="О приложении" icon={CircleHelp} kind="quiet" onClick={() => about(workspace)} /></div>
+          <div className="sidebar-meta"><span>Версия {state.components.manager.installed || '2.0'}</span><IconButton label="О приложении" icon={CircleHelp} kind="quiet" onClick={() => about(workspace)} /></div>
         </div>
       </aside>
       <div className="workspace">

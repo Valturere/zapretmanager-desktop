@@ -31,11 +31,18 @@ export function Overview() {
   const send = (request: BackendRequest) => () => dispatch(request);
   const candidateIds = installation?.profiles.filter(profile => !state.hidden.includes(profile.id)).map(profile => profile.id) ?? [];
   function auto() {
+    if (!ctx.preview) {
+      const description = !installed
+        ? 'Менеджер автоматически найдёт или установит актуальный Zapret, подготовит IPSet и hosts, проверит профили и установит службу только при 100% прохождении основных целей.'
+        : 'Менеджер подготовит IPSet и hosts, проверит видимые профили и установит службу только при 100% прохождении основных целей.';
+      confirm(ctx, 'Запустить автоматический подбор?', description,
+        !installed ? 'Установить и подобрать' : 'Начать подбор', () => {
+          dispatch({ operation: 'runProbe', payload: { mode: 'connectivity', ids: candidateIds, targets: [], targetGroup: 'all', auto: true } });
+          navigate('profiles');
+        });
+      return;
+    }
     if (!installed) {
-      if (!ctx.preview) {
-        navigate('components');
-        return;
-      }
       confirm(ctx, 'Начать автоматическую настройку?',
         'В демонстрации Zapret будет установлен, а лучший профиль запустится после проверки.',
         'Установить и подобрать', () => {
@@ -44,7 +51,7 @@ export function Overview() {
         });
       return;
     }
-    dispatch({ operation: 'runProbe', payload: { mode: 'connectivity', ids: candidateIds, targets: ctx.preview ? defaultTargets : [], auto: true } });
+    dispatch({ operation: 'runProbe', payload: { mode: 'connectivity', ids: candidateIds, targets: defaultTargets, auto: true } });
     navigate('profiles');
   }
 
@@ -63,7 +70,7 @@ export function Overview() {
               onClick={send({ operation: 'stopZapret', payload: {} })}>Остановить</Button>
               : <Button kind="primary" icon={Play} busy={operation === 'Запуск Zapret'} disabled={!!operation}
                 onClick={send({ operation: 'startZapret', payload: {} })}>Запустить</Button>}
-          <Button icon={WandSparkles} disabled={!!operation || !!run || (installed ? !candidateIds.length : !components.zapret.available)} onClick={auto}>Подобрать конфиг</Button>
+          <Button icon={WandSparkles} disabled={!!operation || !!run || (installed ? !candidateIds.length : ctx.preview && !components.zapret.available)} onClick={auto}>Подобрать конфиг</Button>
         </div>
       </div>
       {installation && current && <div className="profile-summary">
@@ -104,7 +111,7 @@ export function Overview() {
           <ArrowDownToLine size={18} aria-hidden /><div><strong>Обновления</strong>
             <small>{updates.length ? updates.map(({ id }) => componentNames[id]).join(', ') : 'Текущий канал · ' + (state.general.channel === 'stable' ? 'стабильный' : 'предварительный')}</small></div>
           <Status tone={updates.length ? 'warn' : 'muted'}>{updates.length ? `Доступно: ${updates.length}`
-            : ctx.preview || components.zapret.available ? 'Нет обновлений' : 'Не проверены'}</Status>
+            : ctx.preview || components.zapret.available || components.manager.available || components.telegram.available ? 'Нет обновлений' : 'Не проверены'}</Status>
           <Button kind="quiet" disabled={!!operation} onClick={updates.length ? () => navigate('components') : send({ operation: 'checkUpdates', payload: {} })}>
             {updates.length ? 'Открыть' : 'Проверить'}</Button>
         </div>

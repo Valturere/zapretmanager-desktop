@@ -1,7 +1,7 @@
 import { ArrowDownToLine, FlaskConical, FolderOpen, RotateCw, Send, Shield, Zap } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
-import type { ComponentAction, ZapretAction } from '../contract';
+import type { ComponentAction, MissingProfileResponse, ZapretAction } from '../contract';
 import { sendToHost } from '../contract';
 import { componentNames } from '../demo';
 import { connectedBuilds } from '../demo-releases';
@@ -12,6 +12,50 @@ import { Select } from '../ui/Select';
 import { confirm, openReport, useWorkspace } from '../workspace';
 import type { Workspace } from '../workspace';
 import { openReleasePicker, releaseNotes } from './ReleasePicker';
+
+function ReplacementProfileDialog({ info, close, confirmChoice }: {
+  info: MissingProfileResponse;
+  close: () => void;
+  confirmChoice: (profile: string) => void;
+}) {
+  const [chosen, setChosen] = useState(info.availableProfiles[0] ?? '');
+  return <>
+    <div className="dialog-content" style={{ display: 'grid', gap: 12 }}>
+      <p>Активный профиль <strong>{info.missingProfileName}</strong> отсутствует в версии <code>{info.targetVersion}</code>. Выберите профиль замены, на который нужно переключиться, или отмените операцию без изменений.</p>
+      <Select label="Профиль замены" value={chosen}
+        options={info.availableProfiles.map(file => ({ value: file, label: file.replace(/\.bat$/i, '') }))}
+        onChange={setChosen} />
+    </div>
+    <footer className="dialog-actions">
+      <Button onClick={close}>Отмена</Button>
+      <Button kind="primary" disabled={!chosen} onClick={() => { close(); confirmChoice(chosen); }}>Продолжить с выбранным профилем</Button>
+    </footer>
+  </>;
+}
+
+export async function runZapretVersion(ctx: Workspace, request: ZapretAction) {
+  if (ctx.preview || !ctx.invoke) {
+    ctx.dispatch({ operation: 'zapretVersion', payload: request });
+    return;
+  }
+  try {
+    const response = await ctx.invoke<MissingProfileResponse | null>({ operation: 'zapretVersion', payload: request });
+    if (response && response.missingProfile && Array.isArray(response.availableProfiles) && response.availableProfiles.length > 0) {
+      ctx.dialog({
+        title: `Профиль отсутствует в Zapret ${response.targetVersion}`,
+        body: close => <ReplacementProfileDialog info={response} close={close} confirmChoice={replacementProfile => {
+          if (request.action === 'manual') {
+            void runZapretVersion(ctx, { ...request, replacementProfile });
+          } else if (request.action === 'install' || request.action === 'update' || request.action === 'reinstall' || request.action === 'rollback') {
+            void runZapretVersion(ctx, { ...request, replacementProfile });
+          }
+        }} />,
+      });
+    }
+  } catch {
+    // Notice already emitted by adapter.invoke
+  }
+}
 
 const icons = { zapret: Shield, telegram: Send, manager: Zap };
 const actions = { install: 'Установить', update: 'Обновить', reinstall: 'Переустановить', rollback: 'Откатить', remove: 'Удалить' };
@@ -76,25 +120,43 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
   const order = installation && available ? releaseOrder(available, installation.version) : null;
   const hasUpdate = !!(available?.compatibility.supported && (order ?? 0) > 0);
   const action = !installation ? 'install' : hasUpdate ? 'update' : 'reinstall';
-  const run = (request: ZapretAction) => dispatch({ operation: 'zapretVersion', payload: request });
+  const run = (request: ZapretAction) => { void runZapretVersion(ctx, request); };
+  function removeZapret() {
+    if (ctx.preview) {
+      confirm(ctx, 'Удалить Zapret?', 'Демонстрационная установка и её резервная копия будут удалены.', 'Удалить', () => run({ action: 'remove' }), true);
+      return;
+    }
+    ctx.dialog({
+      title: 'Удалить Zapret?',
+      description: 'Служба Windows (если установлена) и запущенные процессы Zapret будут остановлены. Выберите, нужно ли сохранить пользовательские списки.',
+      body: close => <footer className="dialog-actions">
+        <Button onClick={close}>Отмена</Button>
+        <Button onClick={() => { close(); run({ action: 'remove', keepUserData: true }); }}>Сохранить мои списки</Button>
+        <Button kind="danger" onClick={() => { close(); run({ action: 'remove', keepUserData: false }); }}>Удалить полностью</Button>
+      </footer>,
+    });
+  }
   function manage(value: string) {
     if (value === 'attach') {
       if (ctx.preview) attach(ctx, 'zapret', connectedBuilds.map(build => build.path), path => run({ action: 'attach', path }));
       else run({ action: 'attach' });
     }
-    else if (value === 'folder' && installation) openReport(ctx, 'Папка · Zapret', installation.path);
+    else if (value === 'discover') run({ action: 'discover' });
+    else if (value === 'folder' && installation) {
+      if (ctx.preview) openReport(ctx, 'Папка · Zapret', installation.path);
+      else dispatch({ operation: 'openFolder', payload: { id: 'zapret' } });
+    }
     else if (value === 'releases') sendToHost({ type: 'openLink', id: 'zapret' });
     else if (value === 'rollback' && backup) confirm(ctx, 'Восстановить резервную копию?',
-      `Локальная копия Zapret ${backup.version} · ${backup.engine.executable}. Профили будут восстановлены вместе с копией.`,
+      `Локальная копия Zapret ${backup.version} · ${backup.engine.executable}. Рабочее состояние и пользовательские списки будут сохранены.`,
       'Откатить', () => run({ action: 'rollback' }));
-    else if (value === 'remove') confirm(ctx, 'Удалить Zapret?',
-      'Демонстрационная установка и её резервная копия будут удалены.', 'Удалить', () => run({ action: 'remove' }), true);
+    else if (value === 'remove') removeZapret();
   }
   function primary() {
     const version = action === 'reinstall' ? installation?.version : available?.version;
     const details = action !== 'reinstall' && available ? releaseNotes(available, installation).join(' ') : '';
     confirm(ctx, `${actions[action]} Zapret ${version ?? ''}?`,
-      details || (ctx.preview ? 'Операция применяется к демонстрационной сборке.' : 'Будет загружен официальный ZIP Flowseal.'),
+      details || (ctx.preview ? 'Операция применяется к демонстрационной сборке.' : 'Будет загружен официальный ZIP Flowseal. Текущие настройки и списки будут сохранены.'),
       actions[action], () => run({ action }));
   }
   return <ComponentEntry id="zapret" installed={installation?.version} available={available?.version}
@@ -105,9 +167,13 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
       disabled={busy || (!available?.compatibility.supported && action !== 'reinstall')} onClick={primary}>{actions[action]}</Button>
     <Button disabled={busy} onClick={() => openReleasePicker(ctx)}>Выбрать версию</Button>
     <Select label="Управление · Zapret" value="more" disabled={busy} options={[
-      { value: 'more', label: 'Ещё', disabled: true }, { value: 'attach', label: 'Подключить папку' },
-      { value: 'folder', label: 'Открыть папку', disabled: !installation }, { value: 'releases', label: 'Релизы на GitHub' },
-      { value: 'rollback', label: 'Откатить', disabled: !backup }, ...(ctx.preview ? [{ value: 'remove', label: 'Удалить', disabled: !installation }] : []),
+      { value: 'more', label: 'Ещё', disabled: true },
+      { value: 'attach', label: 'Подключить папку' },
+      ...(!ctx.preview ? [{ value: 'discover', label: 'Найти автоматически' }] : []),
+      { value: 'folder', label: 'Открыть папку', disabled: !installation },
+      { value: 'releases', label: 'Релизы на GitHub' },
+      { value: 'rollback', label: 'Откатить', disabled: !backup },
+      { value: 'remove', label: 'Удалить', disabled: !installation },
     ]} onChange={manage} />
   </ComponentEntry>;
 }
@@ -115,40 +181,66 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
 function OtherEntry({ ctx, id }: { ctx: Workspace; id: Exclude<ComponentId, 'zapret'> }) {
   const { state, dispatch, preview } = ctx;
   const info = state.components[id];
-  const action = !info.installed ? 'install' : isNewer(info.available, info.installed) ? 'update' : 'reinstall';
+  const hasUpdate = !!(info.installed && info.available && isNewer(info.available, info.installed));
+  const action = !info.installed ? 'install' : hasUpdate ? 'update' : 'reinstall';
   const liveTelegram = !preview && id === 'telegram';
+  const liveManager = !preview && id === 'manager';
   const run = (operation: ComponentAction, path?: string) => dispatch({ operation: 'component', payload: { id, action: operation, path } });
   function manage(value: string) {
     if (value === 'attach') {
       if (liveTelegram) run('attach');
       else attach(ctx, id, [info.path], path => run('attach', path));
     }
-    else if (value === 'autodetect') confirm(ctx, 'Найдена демонстрационная папка', info.path, 'Подключить', () => run('attach', info.path));
-    else if (value === 'folder') openReport(ctx, 'Папка · ' + componentNames[id], info.path);
+    else if (value === 'autodetect') {
+      if (preview) confirm(ctx, 'Найдена демонстрационная папка', info.path, 'Подключить', () => run('attach', info.path));
+      else run('discover');
+    }
+    else if (value === 'folder') {
+      if (preview) openReport(ctx, 'Папка · ' + componentNames[id], info.path);
+      else dispatch({ operation: 'openFolder', payload: { id } });
+    }
     else if (value === 'releases') sendToHost({ type: 'openLink', id });
-    else if (value === 'rollback' || value === 'remove') confirm(ctx, `${actions[value]} ${componentNames[id]}?`,
-      value === 'rollback' ? (preview ? `Будет восстановлена версия ${info.previous}.` : 'Будет восстановлен EXE из резервной копии.')
-        : 'Компонент будет удалён из демонстрационного состояния.',
-      actions[value], () => run(value), value === 'remove');
+    else if (value === 'rollback') confirm(ctx, `${actions.rollback} ${componentNames[id]}?`,
+      preview ? `Будет восстановлена версия ${info.previous}.` : 'Будет восстановлен EXE из резервной копии. Если прокси работает, он перезапустится автоматически.',
+      actions.rollback, () => run('rollback'));
+    else if (value === 'remove') confirm(ctx,
+      liveManager ? 'Удалить программу ZapretManager?' : `Удалить ${componentNames[id]}?`,
+      liveManager
+        ? 'Будут удалены настройки менеджера, автозапуск, временные файлы и сам исполняемый файл ZapretManager.exe. Установленный Zapret и ваши списки останутся на диске, если вы не удаляли их отдельно.'
+        : (preview ? 'Компонент будет удалён из демонстрационного состояния.' : 'Процесс TG WS Proxy будет остановлен, а исполняемый файл и автозапуск удалены.'),
+      liveManager ? 'Удалить программу' : 'Удалить', () => run('remove'), true);
   }
+  const statusText = !info.installed ? 'Не установлен' : hasUpdate ? 'Есть обновление' : info.available ? 'Актуален' : 'Обновления не проверены';
+  const statusTone: Tone = !info.installed ? 'muted' : hasUpdate ? 'warn' : info.available ? 'ok' : 'muted';
   return <ComponentEntry id={id} installed={info.installed} available={info.available || null} path={info.path}
-    status={!info.installed ? 'Не установлен' : action === 'update' ? 'Есть обновление' : info.available ? 'Актуален' : 'Обновления не проверены'}
-    tone={!info.installed ? 'muted' : action === 'update' ? 'warn' : 'ok'}>
+    status={statusText} tone={statusTone}>
     {preview || liveTelegram ? <><Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
       disabled={!!state.operation || (liveTelegram && action === 'reinstall' && !info.available)}
       onClick={() => confirm(ctx, `${actions[action]} ${componentNames[id]}?`,
         preview ? `Версия ${action === 'reinstall' ? info.installed : info.available} в демонстрационной установке.`
-          : 'Будет загружен официальный EXE Flowseal.',
+          : 'Будет загружен официальный EXE Flowseal. Конфигурация, Secret и рабочее состояние прокси будут сохранены.',
         actions[action], () => run(action))}>{actions[action]}</Button>
     <Select label={'Управление · ' + componentNames[id]} value="more" disabled={!!state.operation} options={[
       { value: 'more', label: 'Ещё', disabled: true }, { value: 'attach', label: 'Подключить папку' },
-      ...(preview ? [{ value: 'autodetect', label: 'Найти автоматически' }] : []),
+      { value: 'autodetect', label: 'Найти автоматически' },
       { value: 'folder', label: 'Открыть папку', disabled: !info.installed },
       { value: 'releases', label: 'Релизы на GitHub' }, { value: 'rollback', label: 'Откатить', disabled: !info.previous },
-      ...(preview ? [{ value: 'remove', label: 'Удалить', disabled: !info.installed }] : []),
+      { value: 'remove', label: 'Удалить', disabled: !info.installed },
     ]} onChange={manage} />
       {liveTelegram && <Button disabled={!!state.operation} onClick={() => dispatch({ operation: 'checkUpdates', payload: { id } })}>Проверить</Button>}
-    </> : <Button onClick={() => sendToHost({ type: 'openLink', id })}>Релизы на GitHub</Button>}
+    </> : <>
+      {hasUpdate && <Button icon={ArrowDownToLine} kind="primary" disabled={!!state.operation}
+        onClick={() => confirm(ctx, `Обновить ZapretManager до ${info.available}?`,
+          'Новая версия будет проверена по SHA-256 и запущена с проверкой готовности. При сбое выполнится автоматический откат. Работающий Zapret и TG WS Proxy не будут остановлены.',
+          'Обновить', () => run('update'))}>Обновить</Button>}
+      <Button disabled={!!state.operation} onClick={() => dispatch({ operation: 'checkUpdates', payload: { id } })}>Проверить</Button>
+      <Select label="Управление · ZapretManager" value="more" disabled={!!state.operation} options={[
+        { value: 'more', label: 'Ещё', disabled: true },
+        { value: 'folder', label: 'Открыть папку' },
+        { value: 'releases', label: 'Релизы на GitHub' },
+        { value: 'remove', label: 'Удалить программу' },
+      ]} onChange={manage} />
+    </>}
   </ComponentEntry>;
 }
 

@@ -16,22 +16,30 @@ const timestamp = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle:
 type SortKey = 'name' | 'status' | 'passed' | 'latency' | typeof tcpStatuses[number];
 
 export function showProbeReport(ctx: Workspace, mode: Mode, profile?: ConfigProfile, matching?: ProbeRun) {
-  const run = profile ? matching : ctx.state.runs[mode];
+  const run = profile ? matching : (ctx.state.runs[mode] ?? ctx.state.probeHistory?.[0]);
   if (!profile && !run) return;
   ctx.dialog({
-    title: profile && !run ? 'Подробности профиля' : modeLabels[mode], wide: 'report',
+    title: profile && !run ? 'Подробности профиля' : modeLabels[run?.mode ?? mode], wide: 'report',
     body: close => <ProbeReport initial={run} initialProfile={profile} close={close} />,
   });
 }
 
 function getStats(run: ProbeRun, profiles: ConfigProfile[]) {
-  const states = profiles.map(profile => run.results[profile.id]?.status);
+  const scheduledSet = new Set(run.ids);
+  const scheduledStates = run.ids.map(id => run.results[id]?.status);
+  const checked = scheduledStates.filter(status =>
+    status === 'success' || status === 'partial' || status === 'blocked' || status === 'unsupported').length;
+  const launchErrors = scheduledStates.filter(status => status === 'error').length;
+  const cancelled = scheduledStates.filter(status => status === 'cancelled').length;
+  const incomplete = scheduledStates.filter(status => !status || status === 'pending' || status === 'testing').length;
+  const outside = profiles.filter(profile => !scheduledSet.has(profile.id)).length;
   return [
     { name: 'Запланировано', value: run.ids.length },
-    { name: 'Завершено', value: run.done },
-    { name: 'Ошибки запуска', value: states.filter(status => status === 'error').length },
-    { name: 'Отменено', value: states.filter(status => status === 'cancelled').length },
-    { name: 'Не проверено', value: states.filter(status => !status || status === 'pending').length },
+    { name: 'Проверено', value: checked },
+    { name: 'Ошибки запуска', value: launchErrors },
+    { name: 'Отменено', value: cancelled },
+    { name: 'Не выполнено', value: incomplete },
+    { name: 'Вне выбранной проверки', value: outside },
   ];
 }
 
@@ -55,10 +63,21 @@ function ProbeReport({ initial, initialProfile, close }: {
   initial?: ProbeRun; initialProfile?: ConfigProfile; close: () => void;
 }) {
   const ctx = useWorkspace();
-  const current = initial && ctx.state.runs[initial.mode];
-  const run = current?.startedAt === initial?.startedAt ? current ?? initial : initial;
-  const available = ctx.state.components.zapret.installation?.profiles ?? [];
-  const profiles = run ? available : [];
+  const history = ctx.state.probeHistory ?? [];
+  const [selectedRunKey, setSelectedRunKey] = useState(initial?.runId ?? initial?.startedAt ?? '');
+  const chosenHistory = history.find(item => (item.runId ?? item.startedAt) === selectedRunKey);
+  const activeForMode = initial && ctx.state.runs[initial.mode];
+  const run = activeForMode?.startedAt === (chosenHistory?.startedAt ?? initial?.startedAt)
+    ? activeForMode ?? chosenHistory ?? initial
+    : chosenHistory ?? initial;
+  const currentInstall = ctx.state.components.zapret.installation;
+  const isHistoricalBuild = !!(run && currentInstall && (
+    run.version !== currentInstall.version ||
+    (run.installationPath && run.installationPath.toLowerCase() !== currentInstall.path.toLowerCase())));
+  const available = currentInstall?.profiles ?? [];
+  const profiles = run ? (available.length
+    ? available
+    : run.ids.map(id => ({ id, name: id.replace(/\.bat$/i, ''), file: id, format: 'BAT' as const }))) : [];
   const [detail, setDetail] = useState(initialProfile?.id);
   const [text, setText] = useState(false);
   const [problems, setProblems] = useState(false);
@@ -99,9 +118,15 @@ function ProbeReport({ initial, initialProfile, close }: {
   }
   return <>
     {run && <div className="probe-meta">
-      <div className="probe-time"><strong>Zapret {run.version}</strong>
+      <div className="probe-time"><strong>Zapret {run.version}{isHistoricalBuild ? ' (предыдущая сборка)' : ''}</strong>
         <time dateTime={run.startedAt}>{timestamp.format(new Date(run.startedAt))}</time>
         <span>{run.status === 'cancelled' ? 'Проверка отменена' : run.status === 'running' ? 'Проверяется' : 'Проверка завершена'}</span>
+        {history.length > 1 && <Select label="История проверок" value={run.runId ?? run.startedAt}
+          options={history.map(item => ({
+            value: item.runId ?? item.startedAt,
+            label: `${modeLabels[item.mode]} · ${item.version} · ${timestamp.format(new Date(item.startedAt))}`,
+          }))}
+          onChange={value => { setSelectedRunKey(value); setDetail(undefined); }} />}
       </div>
       <div className="probe-targets" title={run.targets.join(', ')}>Цели ({run.targets.length}) · {run.targets.join(', ')}</div>
       <dl className="probe-stats">{getStats(run, profiles).map(stat => <div key={stat.name}>

@@ -644,15 +644,15 @@ function Wait-TargetExeUnlocked {
 function Build-LaunchArgs {
     param([bool]$IncludeAck)
     $list = New-Object System.Collections.Generic.List[string]
-    if ($restoreHidden) { $list.Add('--start-hidden') }
+    if ($restoreHidden) { $list.Add('"--start-hidden"') }
     if (-not [string]::IsNullOrWhiteSpace($IsolatedSettingsDir)) {
-        $list.Add("--settings-directory=$IsolatedSettingsDir")
+        $list.Add(('"--settings-directory=' + $IsolatedSettingsDir + '"'))
     }
     if ($IncludeAck) {
-        $list.Add("--update-tx=$TransactionId")
-        $list.Add("--update-ack=$AckPath")
+        $list.Add(('"--update-tx=' + $TransactionId + '"'))
+        $list.Add(('"--update-ack=' + $AckPath + '"'))
     }
-    return $list.ToArray()
+    return ,$list.ToArray()
 }
 
 Write-UpdateLog "Старт транзакционного обновления программы. Target=$TargetPath; ExpectedVersion=$ExpectedVersion; ServiceBelongs=$serviceBelongs; ServiceWasRunning=$serviceWasRunning; RestoreHidden=$restoreHidden."
@@ -724,7 +724,7 @@ try {
 
     $launchArgs = Build-LaunchArgs -IncludeAck $true
     Write-UpdateLog ("Запускаем обновлённый ZapretManager для подтверждения готовности. Args={0}" -f ($launchArgs -join ' '))
-    if ($launchArgs.Length -gt 0) {
+    if ($launchArgs.Count -gt 0) {
         $launchedCandidate = Start-Process -FilePath $TargetPath -ArgumentList $launchArgs -PassThru
     } else {
         $launchedCandidate = Start-Process -FilePath $TargetPath -PassThru
@@ -875,7 +875,7 @@ catch {
     if ($restoredExe) {
         try {
             $restoreArgs = Build-LaunchArgs -IncludeAck $false
-            if ($restoreArgs.Length -gt 0) {
+            if ($restoreArgs.Count -gt 0) {
                 Start-Process -FilePath $TargetPath -ArgumentList $restoreArgs | Out-Null
             } else {
                 Start-Process -FilePath $TargetPath | Out-Null

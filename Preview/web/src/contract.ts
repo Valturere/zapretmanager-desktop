@@ -3,12 +3,42 @@ import type {
   Snapshot, TelegramSettings, ZapretRelease,
 } from './model';
 
-export type ComponentAction = 'install' | 'update' | 'reinstall' | 'rollback' | 'remove' | 'attach';
+export type ComponentAction = 'install' | 'update' | 'reinstall' | 'rollback' | 'remove' | 'attach' | 'discover';
 
 export type ZapretAction =
-  | { action: 'manual'; tag: string }
+  | { action: 'manual'; tag: string; replacementProfile?: string }
   | { action: 'attach'; path?: string }
-  | { action: Exclude<ComponentAction, 'attach'> };
+  | { action: 'discover' }
+  | { action: 'remove'; keepUserData?: boolean }
+  | { action: 'install' | 'update' | 'reinstall' | 'rollback'; replacementProfile?: string };
+
+export type MaintenanceTool =
+  | 'hosts'
+  | 'discord'
+  | 'ipset'
+  | 'restoreIpSet'
+  | 'restoreFakes'
+  | 'fixTcpTimestamps'
+  | 'removeStaleWinDivert'
+  | 'removeConflictingServices'
+  | 'recoverIpSet';
+
+export interface MissingProfileResponse {
+  missingProfile: string;
+  missingProfileName: string;
+  targetVersion: string;
+  availableProfiles: string[];
+}
+
+export interface RestartRequiredResponse {
+  restartRequired?: boolean;
+}
+
+export interface CloudflareTestResponse {
+  reportText: string;
+  passed: number;
+  total: number;
+}
 
 export interface ReleaseQuery {
   includePrerelease: boolean;
@@ -25,10 +55,12 @@ export interface ReleasePage {
 export interface Operations {
   startZapret: { profile?: string };
   stopZapret: Record<string, never>;
+  restartZapret: Record<string, never>;
   selectProfile: { id: string };
   setService: { enabled: boolean; profile?: string };
-  runProbe: { mode: Mode; ids: string[]; targets: string[]; auto?: boolean };
+  runProbe: { mode: Mode; ids: string[]; targets: string[]; targetGroup?: string; auto?: boolean };
   cancelProbe: Record<string, never>;
+  saveTargetGroups: { groups: { id?: string; name: string; targetsText: string }[] };
   setHidden: { ids: string[]; hidden: boolean };
   runDiagnostics: Record<string, never>;
   component: { id: Exclude<ComponentId, 'zapret'>; action: ComponentAction; path?: string };
@@ -38,10 +70,13 @@ export interface Operations {
   toggleTelegram: { action: 'start' | 'stop' | 'restart' };
   testCloudflare: { domains: string[] };
   saveTelegram: TelegramSettings;
+  autoTelegram: TelegramSettings;
+  openTelegramLink: Record<string, never>;
+  openFolder: { id: ComponentId };
   saveNetwork: NetworkSettings;
   saveGeneral: GeneralSettings;
   saveList: { id: ListId; value: string; original?: string };
-  maintenance: { tool: 'hosts' | 'discord' | 'ipset' | 'restoreIpSet' | 'restoreFakes' };
+  maintenance: { tool: MaintenanceTool };
 }
 
 export type BackendRequest = {
@@ -52,10 +87,12 @@ export interface WorkspaceAdapter {
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => Snapshot;
   dispatch(request: BackendRequest): void;
+  invoke?<T = unknown>(request: BackendRequest): Promise<T>;
   loadScenario?(scenario: Scenario): void;
   loadZapretReleases(query: ReleaseQuery, signal: AbortSignal): Promise<ReleasePage>;
   readList?(id: ListId): Promise<string>;
-  writeList?(id: ListId, value: string, original: string): Promise<void>;
+  writeList?(id: ListId, value: string, original: string): Promise<RestartRequiredResponse | void>;
+  readTelegramLog?(): Promise<string>;
 }
 
 export interface PreviewResume {
@@ -70,7 +107,8 @@ type HostMessage =
   | { type: 'releaseResponse'; request: number; resume?: PreviewResume; page?: Page }
   | { type: 'openLink'; id: LinkId }
   | { type: 'request'; id: string; request: BackendRequest | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
-      | { operation: 'readList'; payload: { id: ListId } } }
+      | { operation: 'readList'; payload: { id: ListId } }
+      | { operation: 'readTelegramLog'; payload: Record<string, never> } }
   | { type: 'cancelRequest'; id: string };
 
 declare global {

@@ -26,19 +26,29 @@ internal sealed partial class DesktopSession
             : _gameFilter.Read(installation);
         var youtube = installation is null ? null : _youtube.GetMode(installation);
         var ipset = installation is null ? null : _ipSet.GetModeValue(installation);
-        return new NetworkSettings(_settings.PreferredDnsProfileKey, _settings.CustomDnsPrimary ?? "",
-            _settings.CustomDnsSecondary ?? "", _settings.DnsOverHttpsEnabled, _settings.CustomDnsDohTemplate ?? "",
-            ipset switch { "loaded" => "loaded", "any" => "all", _ => "off" }, _settings.AutoUpdateIpSetOnStartupEnabled,
-            game.Mode == "disabled" ? "off" : game.Mode, game.Tcp, game.Udp,
-            youtube is null or "disabled" ? "off" : youtube[3..], _discordFake, _gameFake);
+        return new NetworkSettings(
+            _settings.PreferredDnsProfileKey,
+            _settings.CustomDnsPrimary ?? "",
+            _settings.CustomDnsSecondary ?? "",
+            _settings.DnsOverHttpsEnabled,
+            _settings.CustomDnsDohTemplate ?? "",
+            ipset switch { "loaded" => "loaded", "any" => "all", _ => "off" },
+            _settings.AutoUpdateIpSetOnStartupEnabled,
+            game.Mode == "disabled" ? "off" : game.Mode,
+            game.Tcp,
+            game.Udp,
+            youtube is null or "disabled" ? "off" : youtube[3..],
+            _discordFake,
+            _gameFake);
     }
 
-    private async Task SaveNetworkAsync(NetworkSettings update, CancellationToken token)
+    private async Task<object?> SaveNetworkAsync(NetworkSettings update, CancellationToken token)
     {
         EnsureLiveOperation();
         _ = settingsService.LoadForMigration();
         var current = ReadNetwork();
-        if (current == update) return;
+        if (current == update) return new { restartRequired = false };
+
         var dnsChanged = (current.Dns, current.Primary, current.Secondary, current.Doh, current.DohUrl) !=
             (update.Dns, update.Primary, update.Secondary, update.Doh, update.DohUrl);
         if (dnsChanged) ValidateDns(update);
@@ -50,8 +60,10 @@ internal sealed partial class DesktopSession
         var ipSetChanged = current.Ipset != update.Ipset;
         var discordFakeChanged = current.DiscordFake != update.DiscordFake;
         var gameFakeChanged = current.GameFake != update.GameFake;
+        var requiresKernelRestart = gameChanged || youtubeChanged || ipSetChanged || discordFakeChanged || gameFakeChanged;
+
         var backups = new Dictionary<string, byte[]?>(StringComparer.OrdinalIgnoreCase);
-        if (gameChanged || youtubeChanged || ipSetChanged || discordFakeChanged || gameFakeChanged)
+        if (requiresKernelRestart)
         {
             var installation = RequireInstallation();
             EnsureNoIpSetTransaction(installation);
@@ -71,6 +83,7 @@ internal sealed partial class DesktopSession
             }
         }
 
+        var dnsApplied = false;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -83,8 +96,12 @@ internal sealed partial class DesktopSession
                     _fakes.ApplySelection(installation.RootPath, discordFakeChanged ? update.DiscordFake : null,
                         gameFakeChanged ? update.GameFake : null);
             }
+
             if (dnsChanged)
+            {
                 await _dns.ApplyProfileAsync(update.Dns, update.Primary, update.Secondary, update.Doh, update.DohUrl);
+                dnsApplied = true;
+            }
 
             var saved = settingsService.LoadForMigration();
             saved.PreferredDnsProfileKey = update.Dns;
@@ -94,21 +111,49 @@ internal sealed partial class DesktopSession
             saved.CustomDnsDohTemplate = update.DohUrl;
             saved.AutoUpdateIpSetOnStartupEnabled = update.AutoIpSet;
             saved.HiddenConfigPaths ??= [];
+            saved.CustomTargetGroups ??= [];
             settingsService.SaveMigrated(saved);
             _settings = saved;
         }
-        catch
+        catch (Exception ex)
         {
             foreach (var (path, original) in backups)
             {
-                if (original is not null) AtomicFile.Write(path, original);
-                else if (File.Exists(path)) File.Delete(path);
+                try
+                {
+                    if (original is not null) AtomicFile.Write(path, original);
+                    else if (File.Exists(path)) File.Delete(path);
+                }
+                catch
+                {
+                }
             }
+
+            if (dnsApplied)
+            {
+                try
+                {
+                    await _dns.ApplyProfileAsync(current.Dns, current.Primary, current.Secondary, current.Doh, current.DohUrl);
+                }
+                catch (Exception dnsRollbackEx)
+                {
+                    throw new InvalidOperationException(
+                        "Настройки не сохранились, и не удалось автоматически вернуть прежний системный DNS. Проверьте DNS вручную.",
+                        new AggregateException(ex, dnsRollbackEx));
+                }
+            }
+
             throw;
         }
 
         if (discordFakeChanged || gameFakeChanged) RefreshFakes();
-        Log(backups.Count > 0 ? "Настройки сохранены. Для применения перезапустите профиль или службу." : "Настройки сети сохранены.");
+        ReadRuntime();
+        var isRunning = _installation is not null && (_running > 0 || (OwnsService(_installation, _service) && _service.IsRunning));
+        var restartNeeded = requiresKernelRestart && isRunning;
+        Log(restartNeeded
+            ? "Настройки сети сохранены. Для применения требуется перезапуск активного профиля."
+            : "Настройки сети сохранены.");
+        return new { restartRequired = restartNeeded };
     }
 
     private void ValidateDns(NetworkSettings update)
@@ -131,9 +176,10 @@ internal sealed partial class DesktopSession
         backups[path] = File.Exists(path) ? File.ReadAllBytes(path) : null;
     }
 
-    private async Task MaintainAsync(string tool, CancellationToken token)
+    private async Task<object?> MaintainAsync(string tool, CancellationToken token)
     {
         EnsureLiveOperation();
+        var restartCandidate = false;
         switch (tool)
         {
             case "hosts":
@@ -145,22 +191,79 @@ internal sealed partial class DesktopSession
                 break;
             case "restoreIpSet":
             case "ipset":
+            {
                 var installation = RequireInstallation();
                 EnsureNoIpSetTransaction(installation);
                 await _maintenance.UpdateIpSetListAsync(installation, token);
                 Log("Список IPSet обновлён из Flowseal.");
+                restartCandidate = true;
                 break;
+            }
             case "restoreFakes":
+            {
                 var root = RequireInstallation();
                 EnsureNoIpSetTransaction(root);
                 await new UpstreamDefaultsService().EnsureAsync(root.RootPath, root.Version, token);
                 _fakes.RestoreDefaults(root.RootPath);
                 RefreshFakes();
                 Log("Стандартные Active Fakes восстановлены.");
+                restartCandidate = true;
                 break;
+            }
+            case "fixTcpTimestamps":
+            {
+                var ok = await new DiagnosticsService().EnableTcpTimestampsAsync(token);
+                if (!ok) throw new InvalidOperationException("Не удалось включить TCP timestamps.");
+                Log("TCP timestamps включены.");
+                PushNotice("TCP timestamps включены.", "ok");
+                await RunDiagnosticsAsync(token);
+                break;
+            }
+            case "removeStaleWinDivert":
+            {
+                var ok = await new DiagnosticsService().RemoveStaleWinDivertAsync(_installation, token);
+                if (!ok) throw new InvalidOperationException("Не удалось удалить остаточный драйвер WinDivert (возможно, он используется другим приложением или не относится к этой сборке).");
+                Log("Остаточный драйвер WinDivert удалён.");
+                PushNotice("Остаточный драйвер WinDivert удалён.", "ok");
+                await RunDiagnosticsAsync(token);
+                break;
+            }
+            case "removeConflictingServices":
+            {
+                var services = _lastDiagnosticsReport?.ConflictingServices ?? [];
+                if (services.Count == 0)
+                {
+                    PushNotice("Конфликтующие bypass-службы не найдены.", "muted");
+                    break;
+                }
+
+                var removed = await new DiagnosticsService().RemoveConflictingServicesAsync(services, token);
+                if (removed.Count == 0)
+                {
+                    throw new InvalidOperationException("Не удалось удалить конфликтующие bypass-службы.");
+                }
+
+                Log($"Удалены конфликтующие службы: {string.Join(", ", removed)}.");
+                PushNotice($"Удалены службы: {string.Join(", ", removed)}.", "ok");
+                await RunDiagnosticsAsync(token);
+                break;
+            }
+            case "recoverIpSet":
+            {
+                var installation = RequireInstallation();
+                TcpProbeIpSetScope.Recover(installation);
+                Log("Список IPSet восстановлен из резервной копии.");
+                PushNotice("Список IPSet успешно восстановлен.", "ok");
+                await RunDiagnosticsAsync(token);
+                break;
+            }
             default:
                 throw new ArgumentException("Недопустимая операция обслуживания.");
         }
+
+        ReadRuntime();
+        var isRunning = _installation is not null && (_running > 0 || (OwnsService(_installation, _service) && _service.IsRunning));
+        return new { restartRequired = restartCandidate && isRunning };
     }
 
     private void RefreshFakes()
@@ -187,7 +290,7 @@ internal sealed partial class DesktopSession
         return File.ReadAllText(file.FullName);
     }
 
-    private void SaveEditableList(ListChange change)
+    private object SaveEditableList(ListChange change)
     {
         EnsureLiveOperation();
         if (change.Value is null || change.Value.Contains('\0') || Encoding.UTF8.GetByteCount(change.Value) > 64 * 1024 ||
@@ -199,6 +302,11 @@ internal sealed partial class DesktopSession
         if (change.Id == "ipset") EnsureNoIpSetTransaction(RequireInstallation());
         AtomicFile.Write(path, Encoding.UTF8.GetBytes(change.Value));
         Log("Список сохранён.");
+
+        ReadRuntime();
+        var requiresRestart = change.Id is "include" or "exclude" or "subnets" or "ipset" &&
+            _installation is not null && (_running > 0 || (OwnsService(_installation, _service) && _service.IsRunning));
+        return new { restartRequired = requiresRestart };
     }
 
     private string ResolveListPath(string id)

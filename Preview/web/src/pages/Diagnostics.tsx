@@ -1,17 +1,35 @@
-import { AlertTriangle, Check, CircleX, FileText, Pencil, Play, RotateCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, CircleX, FileText, Pencil, Play, RotateCw, Trash2, Wrench } from 'lucide-react';
 import { checks, launchProblem } from '../demo';
 import { editList } from '../list-editor';
 import type { DiagnosticCheck } from '../model';
 import { Button, PageHeader, Progress } from '../ui/primitives';
 import { confirm, openReport, useWorkspace } from '../workspace';
+import type { Workspace } from '../workspace';
 
-function CheckRow({ check }: { check: DiagnosticCheck }) {
-  const { tone, action } = check;
+function CheckRow({ check, ctx, disabled }: { check: DiagnosticCheck; ctx: Workspace; disabled: boolean }) {
+  const { tone, action, repair, repairLabel } = check;
   const Icon = tone === 'ok' ? Check : tone === 'error' ? CircleX : AlertTriangle;
+  function runRepair() {
+    if (!repair) return;
+    if (repair === 'removeConflictingServices' || repair === 'removeStaleWinDivert') {
+      confirm(ctx, `${repairLabel ?? 'Выполнить исправление'}?`,
+        repair === 'removeConflictingServices'
+          ? 'Конфликтующие сетевые службы обхода (например, GoodbyeDPI) будут остановлены и отключены.'
+          : 'Остаточная служба драйвера WinDivert будет остановлена и удалена.',
+        repairLabel ?? 'Исправить',
+        () => ctx.dispatch({ operation: 'maintenance', payload: { tool: repair } }),
+        true);
+      return;
+    }
+    ctx.dispatch({ operation: 'maintenance', payload: { tool: repair } });
+  }
   return <li className="check-row" data-tone={tone}>
     <div className="check-symbol"><Icon size={16} aria-hidden /></div>
     <div><strong>{check.name}</strong><p>{check.detail}</p>{action && <p className="check-action">{action}</p>}</div>
-    <span className="check-caption">{tone === 'ok' ? 'Пройдено' : tone === 'error' ? 'Ошибка' : 'Внимание'}</span>
+    <div className="actions">
+      {repair && <Button icon={Wrench} kind="quiet" disabled={disabled} onClick={runRepair}>{repairLabel ?? 'Исправить'}</Button>}
+      <span className="check-caption">{tone === 'ok' ? 'Пройдено' : tone === 'error' ? 'Ошибка' : 'Внимание'}</span>
+    </div>
   </li>;
 }
 
@@ -59,10 +77,10 @@ export function Diagnostics() {
       <span data-tone={errors ? 'error' : undefined}><CircleX size={16} aria-hidden /><strong>{errors}</strong> ошибок</span>
     </div>}
     {!!warnings.length && <section className="diagnostic-group">
-      <h2>Требуют внимания</h2><ul>{warnings.map(check => <CheckRow key={check.name} check={check} />)}</ul>
+      <h2>Требуют внимания</h2><ul>{warnings.map(check => <CheckRow key={check.name} check={check} ctx={ctx} disabled={!!state.operation || diagnostic.busy} />)}</ul>
     </section>}
     {!!passed.length && <section className="diagnostic-group">
-      <h2>Пройденные проверки</h2><ul>{passed.map(check => <CheckRow key={check.name} check={check} />)}</ul>
+      <h2>Пройденные проверки</h2><ul>{passed.map(check => <CheckRow key={check.name} check={check} ctx={ctx} disabled={!!state.operation || diagnostic.busy} />)}</ul>
     </section>}
     <section className="diagnostic-group maintenance">
       <h2>Обслуживание</h2>

@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { sendToHost } from './contract';
-import type { BackendRequest, ReleasePage, ReleaseQuery, WorkspaceAdapter } from './contract';
+import type { BackendRequest, ReleasePage, ReleaseQuery, RestartRequiredResponse, WorkspaceAdapter } from './contract';
 import type { ListId, Page, Snapshot } from './model';
 import './styles/theme.css';
 import './styles/controls.css';
@@ -9,7 +9,11 @@ import './styles/layout.css';
 import './styles/pages.css';
 import './styles/reports.css';
 
-type Request = BackendRequest | { operation: 'loadZapretReleases'; payload: ReleaseQuery } | { operation: 'readList'; payload: { id: ListId } };
+type Request =
+  | BackendRequest
+  | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
+  | { operation: 'readList'; payload: { id: ListId } }
+  | { operation: 'readTelegramLog'; payload: Record<string, never> };
 type Result = { type: 'response'; id: string; ok: boolean; data?: unknown; error?: string };
 type Message = Result | { type: 'snapshot'; state: Snapshot; page?: Page };
 
@@ -55,12 +59,24 @@ const adapter: WorkspaceAdapter = {
       listeners.forEach(listener => listener());
     });
   },
+  invoke: async <T = unknown>(operation: BackendRequest) => {
+    try {
+      return await request(operation) as T;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Операцию не удалось выполнить.';
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: { text: message, tone: 'error', serial: ++sequence } };
+        listeners.forEach(listener => listener());
+      }
+      throw error;
+    }
+  },
   loadZapretReleases: async (payload, signal) =>
     await request({ operation: 'loadZapretReleases', payload }, signal) as ReleasePage,
   readList: async id => await request({ operation: 'readList', payload: { id } }) as string,
-  writeList: async (id, value, original) => {
-    await request({ operation: 'saveList', payload: { id, value, original } });
-  },
+  writeList: async (id, value, original) =>
+    await request({ operation: 'saveList', payload: { id, value, original } }) as RestartRequiredResponse,
+  readTelegramLog: async () => await request({ operation: 'readTelegramLog', payload: {} }) as string,
 };
 
 window.chrome?.webview?.addEventListener('message', (event: Event) => {

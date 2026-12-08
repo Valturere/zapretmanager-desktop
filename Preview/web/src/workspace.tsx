@@ -11,9 +11,11 @@ export interface Workspace {
   preview: boolean;
   navigate: (page: Page) => void;
   dispatch: (request: BackendRequest) => void;
+  invoke?: WorkspaceAdapter['invoke'];
   loadZapretReleases: WorkspaceAdapter['loadZapretReleases'];
   readList?: WorkspaceAdapter['readList'];
   writeList?: WorkspaceAdapter['writeList'];
+  readTelegramLog?: WorkspaceAdapter['readTelegramLog'];
   dialog: (spec: DialogSpec) => void;
   notify: (text: string, tone?: Tone) => void;
   registerDirty: (dirty: boolean) => void;
@@ -78,4 +80,10 @@ export function installService(workspace: Workspace, profile: string) {
   confirm(workspace, 'Установить службу Windows?',
     'Выбранный профиль запустится в режиме службы и будет готов к автозапуску.',
     'Установить службу', () => workspace.dispatch({ operation: 'setService', payload: { enabled: true, profile } }));
+}
+
+export function promptRestartZapret(workspace: Workspace, reason: string) {
+  confirm(workspace, 'Перезапустить Zapret сейчас?',
+    reason,
+    'Перезапустить', () => workspace.dispatch({ operation: 'restartZapret', payload: {} }));
 }

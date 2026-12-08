@@ -47,7 +47,17 @@ export interface CheckResult {
   tcp?: TcpProtocolResult[];
 }
 
+export interface TargetGroupOption {
+  id: string;
+  name: string;
+  targetsText: string;
+  custom: boolean;
+}
+
 export interface ProbeRun {
+  runId?: string;
+  installationPath?: string;
+  targetGroup?: string | null;
   mode: Mode;
   ids: string[];
   targets: string[];
@@ -66,6 +76,8 @@ export interface DiagnosticCheck {
   tone: Tone;
   detail: string;
   action?: string;
+  repair?: 'fixTcpTimestamps' | 'removeStaleWinDivert' | 'removeConflictingServices' | 'recoverIpSet';
+  repairLabel?: string;
 }
 
 export interface InstalledComponent {
@@ -161,16 +173,19 @@ export interface Snapshot {
   service: boolean;
   telegramRunning: boolean;
   activeProfile: string;
+  runningProfile?: string;
   hidden: string[];
   components: { zapret: ZapretComponent } & Record<Exclude<ComponentId, 'zapret'>, InstalledComponent>;
   catalogMode: CatalogMode;
   suppressedZapretReleases: Partial<Record<UpdateChannel, { tag: string; version: string }>>;
+  targetGroups?: TargetGroupOption[];
   telegram: TelegramSettings;
   network: NetworkSettings;
   general: GeneralSettings;
   lists: Record<ListId, string>;
   fakeCandidates?: string[];
   runs: Partial<Record<Mode, ProbeRun>>;
+  probeHistory?: ProbeRun[];
   diagnostic: { busy: boolean; done: number; checks: DiagnosticCheck[] };
   activity: { text: string; time: string; tone: Tone }[];
   logs: string[];

@@ -7,6 +7,7 @@ import { releaseOrder } from '../releases';
 import { Button, Callout, Input, Switch } from '../ui/primitives';
 import { ScrollArea } from '../ui/ScrollArea';
 import type { Workspace } from '../workspace';
+import { runZapretVersion } from './Components';
 
 const dates = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
@@ -122,7 +123,7 @@ function ReleasePicker({ ctx, current, close }: {
       <Button kind="quiet" icon={ArrowUpRight} onClick={() => sendToHost({ type: 'openLink', id: 'zapret' })}>Релизы Flowseal</Button>
       <Button onClick={close}>Отмена</Button>
       <Button kind="primary" icon={ArrowDownToLine} disabled={!selected || pending}
-        onClick={() => { if (selected) { close(); ctx.dispatch({ operation: 'zapretVersion', payload: { action: 'manual', tag: selected.tag } }); } }}>
+        onClick={() => { if (selected) { close(); void runZapretVersion(ctx, { action: 'manual', tag: selected.tag }); } }}>
         {selected ? releaseActionLabel(selected, current) : 'Установить версию'}
       </Button>
     </footer>

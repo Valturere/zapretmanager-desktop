@@ -70,12 +70,13 @@ public partial class App : System.Windows.Application
         try
         {
             var startHidden = e.Args.Any(arg => string.Equals(arg, "--start-hidden", StringComparison.OrdinalIgnoreCase));
+            var legacyUi = e.Args.Contains("--legacy-ui", StringComparer.OrdinalIgnoreCase);
             var updateAck = ParseUpdateAckContext(e.Args, startHidden);
-            if (e.Args.Contains("--web-ui", StringComparer.OrdinalIgnoreCase) || updateAck is not null)
+            if (!legacyUi || updateAck is not null)
             {
                 const string settingsPrefix = "--settings-directory=";
                 var settingsArgument = e.Args.FirstOrDefault(arg => arg.StartsWith(settingsPrefix, StringComparison.OrdinalIgnoreCase));
-                var isolatedDirectory = settingsArgument is null ? null : Path.GetFullPath(settingsArgument[settingsPrefix.Length..]);
+                var isolatedDirectory = settingsArgument is null ? null : Path.GetFullPath(settingsArgument[settingsPrefix.Length..].Trim().Trim('"'));
                 var desktop = new DesktopWindow(isolatedDirectory, updateAck);
                 MainWindow = desktop;
                 if (!startHidden) desktop.BringToFront();

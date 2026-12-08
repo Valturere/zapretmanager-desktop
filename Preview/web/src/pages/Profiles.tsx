@@ -1,25 +1,99 @@
-import { ArrowDownToLine, FileText, Play, Search, ServerCog } from 'lucide-react';
+import { ArrowDownToLine, FileText, Play, Plus, Search, ServerCog, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { targetPresets } from '../demo';
 import { editList } from '../list-editor';
 import { isPingOnly } from '../demo-probe';
 import { activeProbe, recommendedProfile, resultLabels, standardSummary, targetsMatch, tcpSummary } from '../probe';
-import type { Mode } from '../model';
+import type { Mode, TargetGroupOption } from '../model';
 import { Button, Callout, Input, PageHeader, Progress, Segmented, Status } from '../ui/primitives';
+import { ScrollArea } from '../ui/ScrollArea';
 import { Select } from '../ui/Select';
 import { confirm, installService, useWorkspace } from '../workspace';
+import type { Workspace } from '../workspace';
+import { TextLines } from './form-parts';
 import { showHidden } from './ProfileDetails';
 import { showProbeReport } from './ProbeReport';
 import { ProfileTable } from './ProfileTable';
 import type { Sort, SortField } from './ProfileTable';
 
 const modes = [{ value: 'connectivity', label: 'Доступность' }, { value: 'tcp', label: 'TCP 16–20' }];
-const sets = [
+const previewSets = [
   { value: 'all', label: 'Все домены' }, { value: 'youtube', label: 'YouTube' },
   { value: 'discord', label: 'Discord' }, { value: 'cloudflare', label: 'Cloudflare' }, { value: 'custom', label: 'Пользовательские цели' },
 ];
 const nameCollator = new Intl.Collator('en', { numeric: true, ignorePunctuation: true });
 const statusCollator = new Intl.Collator('ru');
+
+function TargetGroupsDialog({ initial, close, save }: {
+  initial: TargetGroupOption[];
+  close: () => void;
+  save: (groups: { id?: string; name: string; targetsText: string }[]) => Promise<void>;
+}) {
+  const [items, setItems] = useState(initial.map(item => ({ id: item.id, name: item.name, targetsText: item.targetsText })));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  function add() {
+    setItems(current => [...current, { id: '', name: `Группа ${current.length + 1}`, targetsText: 'example.com' }]);
+  }
+
+  function update(index: number, patch: Partial<{ name: string; targetsText: string }>) {
+    setItems(current => current.map((item, idx) => idx === index ? { ...item, ...patch } : item));
+  }
+
+  function remove(index: number) {
+    setItems(current => current.filter((_, idx) => idx !== index));
+  }
+
+  async function submit() {
+    setSaving(true);
+    setError('');
+    try {
+      await save(items);
+      close();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось сохранить группы целей.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <>
+    <ScrollArea label="Пользовательские группы целей" className="report-scroll">
+      <div className="dialog-content" style={{ display: 'grid', gap: 12 }}>
+        {!items.length && <p className="muted">Пользовательские группы ещё не добавлены. Вы можете создать группу с доменами, URL или PING-целями.</p>}
+        {items.map((item, index) => <div key={index} style={{ display: 'grid', gap: 8, padding: 12, border: '1px solid var(--border)', borderRadius: 10 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <Input label="Название группы" value={item.name} placeholder="Например: Игры или Видео"
+              onChange={event => update(index, { name: event.target.value })} />
+            <Button icon={Trash2} kind="quiet" onClick={() => remove(index)}>Удалить</Button>
+          </div>
+          <TextLines label="Цели проверки" value={item.targetsText} placeholder="example.com, https://example.com, PING:1.1.1.1"
+            onChange={value => update(index, { targetsText: value })} />
+        </div>)}
+        <div><Button icon={Plus} onClick={add}>Добавить группу</Button></div>
+        {error && <p className="field-error" role="status">{error}</p>}
+      </div>
+    </ScrollArea>
+    <footer className="dialog-actions">
+      <Button disabled={saving} onClick={close}>Отмена</Button>
+      <Button kind="primary" busy={saving} disabled={saving} onClick={() => void submit()}>Сохранить группы</Button>
+    </footer>
+  </>;
+}
+
+function openTargetGroups(ctx: Workspace) {
+  const customGroups = (ctx.state.targetGroups ?? []).filter(group => group.custom);
+  ctx.dialog({
+    title: 'Пользовательские группы целей',
+    description: 'Встроенные группы сохраняются автоматически. Здесь можно добавить, изменить или удалить свои наборы целей.',
+    wide: true,
+    body: close => <TargetGroupsDialog initial={customGroups} close={close} save={async groups => {
+      if (ctx.invoke) await ctx.invoke({ operation: 'saveTargetGroups', payload: { groups } });
+      else ctx.dispatch({ operation: 'saveTargetGroups', payload: { groups } });
+    }} />,
+  });
+}
 
 export function Profiles() {
   const ctx = useWorkspace();
@@ -33,12 +107,19 @@ export function Profiles() {
   const [sort, setSort] = useState<Sort>({ field: 'name', reverse: false });
   const anchor = useRef(state.activeProfile);
   const run = state.runs[mode];
+  const liveGroups = state.targetGroups?.length
+    ? state.targetGroups.map(group => ({ value: group.id, label: group.name }))
+    : [{ value: 'all', label: 'Все домены' }];
+  const groupOptions = ctx.preview ? previewSets : liveGroups;
+  const activeTargetSet = groupOptions.some(option => option.value === targetSet) ? targetSet : 'all';
   const visible = installed?.profiles.filter(profile => !state.hidden.includes(profile.id)) ?? [];
   const custom = state.lists.targets.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
-  const rawTargets = targetSet === 'all' ? [...Object.values(targetPresets).flat(), ...custom]
-    : targetSet === 'custom' ? custom : targetPresets[targetSet as keyof typeof targetPresets];
+  const rawTargets = activeTargetSet === 'all' ? [...Object.values(targetPresets).flat(), ...custom]
+    : activeTargetSet === 'custom' ? custom : (targetPresets[activeTargetSet as keyof typeof targetPresets] ?? []);
   const targets = ctx.preview ? [...new Set(rawTargets)].filter(name => mode !== 'tcp' || !isPingOnly(name)) : [];
-  const matchingRun = run && (!ctx.preview || targetsMatch(run.targets, targets)) ? run : undefined;
+  const matchingRun = run && (ctx.preview
+    ? targetsMatch(run.targets, targets)
+    : mode === 'tcp' || !run.targetGroup || run.targetGroup === activeTargetSet) ? run : undefined;
   const targetsMissing = ctx.preview && !targets.length;
   const results = matchingRun?.results ?? {};
   const rows = visible.filter(profile => profile.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).sort((a, b) => {
@@ -63,7 +144,10 @@ export function Profiles() {
 
   function start(all: boolean) {
     const ids = (all ? visible : selected).map(profile => profile.id);
-    dispatch({ operation: 'runProbe', payload: { mode, ids, targets } });
+    dispatch({
+      operation: 'runProbe',
+      payload: { mode, ids, targets, targetGroup: mode === 'connectivity' ? activeTargetSet : undefined },
+    });
   }
 
   function select(id: string, event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }, checkbox = false) {
@@ -94,6 +178,7 @@ export function Profiles() {
   function profileAction(value: string) {
     if (value === 'hidden') showHidden(ctx);
     if (value === 'edit') editList(ctx, 'targets');
+    if (value === 'groups') openTargetGroups(ctx);
     if (value === 'choose' && single) {
       dispatch({ operation: 'selectProfile', payload: { id: single.id } });
       ctx.notify('Профиль выбран');
@@ -107,11 +192,11 @@ export function Profiles() {
 
   return <div className="page profiles-page">
     <PageHeader title="Конфиги" description="Проверяйте профили и выбирайте подходящий для своей сети.">
-      <Button icon={FileText} disabled={!run} onClick={() => showProbeReport(ctx, mode)}>Отчёт</Button>
+      <Button icon={FileText} disabled={!run && !(state.probeHistory?.length)} onClick={() => showProbeReport(ctx, mode)}>Отчёт</Button>
     </PageHeader>
     <div className="config-controls">
       <Segmented label="Режим проверки" items={modes} value={mode} onChange={value => setMode(value as Mode)} />
-      {ctx.preview && <Select label="Цели проверки" value={targetSet} options={sets} onChange={setTargetSet} />}
+      {(ctx.preview || mode === 'connectivity') && <Select label="Цели проверки" value={activeTargetSet} options={groupOptions} onChange={setTargetSet} />}
       <div className="actions probe-actions">
         <Button aria-label="Проверить выбранные" title="Проверить выбранные" className="probe-selected"
           disabled={!selected.length || !!progress || !!state.operation || targetsMissing} onClick={() => start(false)}>
@@ -140,6 +225,7 @@ export function Profiles() {
             { value: 'hide', label: 'Скрыть выбранные', disabled: !selected.length || !!progress },
             { value: 'hidden', label: `Скрытые профили (${state.hidden.length})` },
             { value: 'edit', label: 'Редактировать цели', disabled: !installed },
+            ...(!ctx.preview ? [{ value: 'groups', label: 'Группы целей…' }] : []),
           ]} onChange={profileAction} />
         </div>
       </div>

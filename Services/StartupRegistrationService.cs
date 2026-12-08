@@ -40,7 +40,7 @@ public sealed class StartupRegistrationService
             throw new InvalidOperationException("Не удалось определить путь к текущему exe для автозапуска.");
         }
 
-        RegisterScheduledTask(executablePath, useWebUi ? StartupArguments + " --web-ui" : StartupArguments);
+        RegisterScheduledTask(executablePath, StartupArguments);
     }
 
     public string BuildSetEnabledErrorMessage(Exception exception, bool enable)
