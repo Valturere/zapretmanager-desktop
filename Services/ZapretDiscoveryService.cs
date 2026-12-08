@@ -77,6 +77,178 @@ public sealed class ZapretDiscoveryService
         };
     }
 
+    public InstallationValidationReport ValidateInstallation(string rootPath)
+    {
+        var issues = new List<string>();
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+        {
+            return new InstallationValidationReport(InstallationValidationKind.NotFound, null, ["Папка Zapret не найдена."]);
+        }
+
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+        var serviceBatPath = Path.Combine(fullRoot, "service.bat");
+        if (!File.Exists(serviceBatPath))
+        {
+            return new InstallationValidationReport(InstallationValidationKind.NotFound, null, ["Не найдена папка Zapret с файлом service.bat."]);
+        }
+
+        var binPath = Path.Combine(fullRoot, "bin");
+        var first = Path.Combine(binPath, ZapretEngine.FirstGenerationExecutable);
+        var second = Path.Combine(binPath, ZapretEngine.SecondGenerationExecutable);
+        var hasFirst = File.Exists(first);
+        var hasSecond = File.Exists(second);
+
+        if (hasFirst && hasSecond)
+        {
+            return new InstallationValidationReport(
+                InstallationValidationKind.MixedGeneration,
+                null,
+                ["В папке bin найдены одновременно winws.exe и winws2.exe. Смешанная установка не поддерживается."]);
+        }
+
+        if (!hasFirst && !hasSecond)
+        {
+            return new InstallationValidationReport(
+                InstallationValidationKind.Incomplete,
+                null,
+                ["В папке bin отсутствуют winws.exe и winws2.exe."]);
+        }
+
+        var enginePath = hasSecond ? second : first;
+        if (!HasPeMagic(enginePath))
+        {
+            issues.Add($"Исполняемый файл ядра {Path.GetFileName(enginePath)} повреждён или пуст.");
+        }
+
+        var luaDir = Path.Combine(fullRoot, "lua");
+        if (hasFirst && File.Exists(Path.Combine(luaDir, "zapret-antidpi.lua")))
+        {
+            return new InstallationValidationReport(
+                InstallationValidationKind.MixedGeneration,
+                null,
+                ["В установке первого поколения (winws.exe) обнаружены Lua-библиотеки Zapret 2."]);
+        }
+
+        if (hasSecond)
+        {
+            if (!Directory.Exists(luaDir))
+            {
+                issues.Add("В установке с winws2.exe отсутствует папка lua.");
+            }
+            else
+            {
+                foreach (var requiredLua in new[] { "zapret-lib.lua", "zapret-antidpi.lua" })
+                {
+                    var luaFile = Path.Combine(luaDir, requiredLua);
+                    if (!File.Exists(luaFile) || new FileInfo(luaFile).Length == 0)
+                    {
+                        issues.Add($"В папке lua отсутствует обязательный файл {requiredLua}.");
+                    }
+                }
+            }
+        }
+
+        var winDivertDll = Path.Combine(binPath, "WinDivert.dll");
+        var hasWinDivertSys = File.Exists(Path.Combine(binPath, "WinDivert64.sys")) ||
+                              File.Exists(Path.Combine(binPath, "WinDivert32.sys"));
+        var cygwinDll = Path.Combine(binPath, "cygwin1.dll");
+        if (!File.Exists(winDivertDll)) issues.Add("В папке bin отсутствует WinDivert.dll.");
+        if (!hasWinDivertSys) issues.Add("В папке bin отсутствует драйвер WinDivert64.sys / WinDivert32.sys.");
+        if (!File.Exists(cygwinDll)) issues.Add("В папке bin отсутствует cygwin1.dll.");
+
+        if (!Directory.Exists(Path.Combine(fullRoot, "lists"))) issues.Add("Отсутствует папка lists.");
+        if (!Directory.Exists(Path.Combine(fullRoot, "utils"))) issues.Add("Отсутствует папка utils.");
+
+        var serviceBytes = File.ReadAllBytes(serviceBatPath);
+        if (serviceBytes.Length == 0 || serviceBytes.Contains((byte)0))
+        {
+            return new InstallationValidationReport(
+                InstallationValidationKind.CorruptedProfile,
+                null,
+                ["Файл service.bat пуст или повреждён."]);
+        }
+
+        var installation = TryLoad(fullRoot, out var loadError);
+        if (installation is null)
+        {
+            return new InstallationValidationReport(
+                InstallationValidationKind.Incomplete,
+                null,
+                [loadError ?? "Не удалось загрузить установку Zapret."]);
+        }
+
+        var parsedVersion = ReleaseVersion.Parse(installation.Version);
+        if (parsedVersion is null || parsedVersion.Core.Major is not (1 or 2))
+        {
+            return new InstallationValidationReport(
+                InstallationValidationKind.UnsupportedHistorical,
+                installation,
+                [$"Версия сборки ({installation.Version}) не относится к поддерживаемым релизам Flowseal 1.x/2.x."]);
+        }
+
+        if (installation.Profiles.Count == 0)
+        {
+            issues.Add("В папке сборки не найдено ни одного BAT-профиля стратегий.");
+        }
+
+        if (issues.Count > 0)
+        {
+            return new InstallationValidationReport(InstallationValidationKind.Incomplete, installation, issues);
+        }
+
+        var corruptedProfiles = new List<string>();
+        var expectedExe = installation.Engine.ExecutableName;
+        var forbiddenExe = installation.Engine.Generation == 2
+            ? ZapretEngine.FirstGenerationExecutable
+            : ZapretEngine.SecondGenerationExecutable;
+
+        foreach (var profile in installation.Profiles)
+        {
+            try
+            {
+                var raw = File.ReadAllBytes(profile.FilePath);
+                if (raw.Length == 0 || raw.Contains((byte)0))
+                {
+                    corruptedProfiles.Add($"Профиль {profile.FileName} пуст или повреждён.");
+                    continue;
+                }
+
+                var text = File.ReadAllText(profile.FilePath);
+                var referencesExpected = text.Contains(expectedExe, StringComparison.OrdinalIgnoreCase);
+                var referencesForbidden = text.Contains(forbiddenExe, StringComparison.OrdinalIgnoreCase);
+                if (referencesForbidden && !referencesExpected)
+                {
+                    corruptedProfiles.Add($"Профиль {profile.FileName} обращается к {forbiddenExe} вместо {expectedExe}.");
+                }
+            }
+            catch (IOException)
+            {
+                corruptedProfiles.Add($"Не удалось прочитать профиль {profile.FileName}.");
+            }
+        }
+
+        if (corruptedProfiles.Count > 0)
+        {
+            return new InstallationValidationReport(InstallationValidationKind.CorruptedProfile, installation, corruptedProfiles);
+        }
+
+        return new InstallationValidationReport(InstallationValidationKind.Compatible, installation, []);
+    }
+
+    private static bool HasPeMagic(string filePath)
+    {
+        try
+        {
+            using var stream = File.OpenRead(filePath);
+            if (stream.Length < 64) return false;
+            return stream.ReadByte() == 'M' && stream.ReadByte() == 'Z';
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal static string? ResolveExecutable(string rootPath, out string? error)
     {
         error = null;
@@ -99,11 +271,12 @@ public sealed class ZapretDiscoveryService
 
         if (hasSecond)
         {
-            if (Directory.Exists(Path.Combine(rootPath, "lua")))
+            var luaDir = Path.Combine(rootPath, "lua");
+            if (Directory.Exists(luaDir) && Directory.EnumerateFiles(luaDir, "*.lua", SearchOption.TopDirectoryOnly).Any())
             {
                 return second;
             }
-            error = "В установке с winws2.exe отсутствует папка lua.";
+            error = "В установке с winws2.exe отсутствует папка lua или обязательные Lua-файлы.";
             return null;
         }
 

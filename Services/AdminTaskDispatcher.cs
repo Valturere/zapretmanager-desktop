@@ -1,9 +1,15 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using ZapretManager.Models;
 
 namespace ZapretManager.Services;
 
 public static class AdminTaskDispatcher
 {
+    private static readonly Regex LogTimestampRegex = new(
+        @"^\[(?<ts>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\]",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
     public static async Task<int?> TryRunAsync(string[] args)
     {
         if (args.Length == 0)
@@ -58,7 +64,45 @@ public static class AdminTaskDispatcher
                     throw new InvalidOperationException("Выбранный конфиг не найден.");
                 }
 
-                await serviceManager.InstallAsync(installation, profile);
+                var existingRegistration = serviceManager.CaptureRegistrationSnapshot(installation);
+                bool startImmediately;
+                var explicitStartArg = args.Skip(3).FirstOrDefault(arg =>
+                    arg.StartsWith("--start-immediately=", StringComparison.OrdinalIgnoreCase));
+
+                if (explicitStartArg is not null &&
+                    bool.TryParse(explicitStartArg["--start-immediately=".Length..], out var parsedStart))
+                {
+                    startImmediately = parsedStart;
+                }
+                else
+                {
+                    startImmediately = ShouldStartServiceOnLegacyInstall(existingRegistration);
+                }
+
+                var isLegacyUpdateInPlace = existingRegistration.IsRegistered &&
+                    existingRegistration.UsesManagerServiceHost &&
+                    string.Equals(existingRegistration.InstallationRootPath, installation.RootPath, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(existingRegistration.ProfileToken, profile.FileName, StringComparison.OrdinalIgnoreCase) &&
+                    !startImmediately;
+
+                if (isLegacyUpdateInPlace)
+                {
+                    await serviceManager.UpdateServiceConfigurationInPlaceAsync(
+                        installation,
+                        profile,
+                        serviceHostExecutablePath: null,
+                        preservedRegistration: existingRegistration);
+                }
+                else
+                {
+                    await serviceManager.InstallAsync(
+                        installation,
+                        profile,
+                        serviceHostExecutablePath: null,
+                        startImmediately: startImmediately,
+                        preservedRegistration: existingRegistration.IsRegistered ? existingRegistration : null,
+                        configureTcpTimestamps: !existingRegistration.IsRegistered);
+                }
                 return 0;
             }
 
@@ -209,5 +253,179 @@ public static class AdminTaskDispatcher
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         await File.WriteAllTextAsync(outputPath, errorMessage ?? string.Empty);
+    }
+
+    internal static bool ShouldStartServiceOnLegacyInstall(
+        ServiceRegistrationSnapshot existingRegistration,
+        string? managerUpdateLogPath = null,
+        string? serviceStartLogPath = null,
+        Func<DateTime, bool>? scmStoppedSinceCheck = null,
+        DateTime? nowLocal = null)
+    {
+        if (!existingRegistration.IsRegistered)
+        {
+            return true;
+        }
+
+        if (existingRegistration.IsRunning)
+        {
+            return true;
+        }
+
+        var now = nowLocal ?? DateTime.Now;
+        var updateLog = managerUpdateLogPath
+            ?? Path.Combine(AppDataPaths.GetManagerUpdateDirectory(), "manager-update.log");
+        var legacyUpdateStart = TryReadRecentLegacyUpdateStartLocalTime(updateLog, now);
+        if (!legacyUpdateStart.HasValue)
+        {
+            // Normal explicit --install-service call (not inside v1.1.0 updater script).
+            return true;
+        }
+
+        var windowStart = legacyUpdateStart.Value.AddSeconds(-3);
+        var serviceLog = serviceStartLogPath ?? ZapretServiceLogger.CurrentLogPath;
+        if (HasServiceStopEntrySince(serviceLog, windowStart))
+        {
+            return true;
+        }
+
+        if ((scmStoppedSinceCheck ?? HasScmStopEventSince)(windowStart))
+        {
+            return true;
+        }
+
+        // Legacy v1.1.0 updater called --install-service while the service was already Stopped prior to update.
+        return false;
+    }
+
+    internal static DateTime? TryReadRecentLegacyUpdateStartLocalTime(string logPath, DateTime nowLocal)
+    {
+        try
+        {
+            if (!File.Exists(logPath))
+            {
+                return null;
+            }
+
+            var lines = File.ReadAllLines(logPath);
+            for (var i = lines.Length - 1; i >= 0; i--)
+            {
+                var line = lines[i];
+                if (!line.Contains("Старт обновления программы.", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var match = LogTimestampRegex.Match(line);
+                if (!match.Success)
+                {
+                    continue;
+                }
+
+                if (DateTime.TryParseExact(
+                        match.Groups["ts"].Value,
+                        "yyyy-MM-dd HH:mm:ss.fff",
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeLocal,
+                        out var timestamp) &&
+                    nowLocal - timestamp <= TimeSpan.FromSeconds(120) &&
+                    nowLocal - timestamp >= TimeSpan.FromSeconds(-10))
+                {
+                    return timestamp;
+                }
+
+                break;
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    internal static bool HasServiceStopEntrySince(string serviceLogPath, DateTime sinceLocal)
+    {
+        try
+        {
+            if (!File.Exists(serviceLogPath))
+            {
+                return false;
+            }
+
+            var lines = File.ReadAllLines(serviceLogPath);
+            for (var i = lines.Length - 1; i >= 0; i--)
+            {
+                var line = lines[i];
+                if (!line.Contains("Получен запрос на остановку службы zapret.", StringComparison.OrdinalIgnoreCase) &&
+                    !line.Contains("Служба zapret остановлена.", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var match = LogTimestampRegex.Match(line);
+                if (match.Success &&
+                    DateTime.TryParseExact(
+                        match.Groups["ts"].Value,
+                        "yyyy-MM-dd HH:mm:ss.fff",
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeLocal,
+                        out var timestamp))
+                {
+                    if (timestamp >= sinceLocal)
+                    {
+                        return true;
+                    }
+
+                    // Older than window; earlier entries are even older.
+                    break;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private static bool HasScmStopEventSince(DateTime sinceLocal)
+    {
+        try
+        {
+            using var log = new EventLog("System");
+            for (var i = log.Entries.Count - 1; i >= 0 && i >= log.Entries.Count - 250; i--)
+            {
+                var entry = log.Entries[i];
+                if (entry.TimeGenerated < sinceLocal)
+                {
+                    break;
+                }
+
+                if (!string.Equals(entry.Source, "Service Control Manager", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var eventId = entry.InstanceId & 0xFFFF;
+                if (eventId != 7036)
+                {
+                    continue;
+                }
+
+                var msg = entry.Message ?? string.Empty;
+                if (msg.Contains("zapret", StringComparison.OrdinalIgnoreCase) &&
+                    (msg.Contains("stopped", StringComparison.OrdinalIgnoreCase) ||
+                     msg.Contains("остановлена", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
     }
 }

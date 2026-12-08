@@ -12,8 +12,7 @@ public sealed class AppSettingsService
 
     private readonly string _settingsPath;
 
-    public AppSettingsService() : this(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZapretManager"))
+    public AppSettingsService() : this(AppDataPaths.GetRoot())
     {
     }
 
@@ -21,6 +20,9 @@ public sealed class AppSettingsService
     {
         _settingsPath = Path.Combine(directory, "settings.json");
     }
+
+    internal string SettingsDirectory => Path.GetDirectoryName(_settingsPath)!;
+    internal string SettingsFilePath => _settingsPath;
 
     public AppSettings Load()
     {

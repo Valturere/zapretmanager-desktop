@@ -36,6 +36,8 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     public bool CloseToTray => _settings.CloseToTrayEnabled;
     public bool MinimizeToTray => _settings.MinimizeToTrayEnabled;
     public bool DiagnosticsRunning { get; private set; }
+    public bool HasCriticalStartupError { get; private set; }
+    public string? CriticalStartupError { get; private set; }
     public string? Operation { get; set; }
     public event Action? Changed;
     public event Action<string>? UpdateAvailable;
@@ -51,8 +53,10 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         {
             _settings = settingsService.LoadForMigration();
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
         {
+            HasCriticalStartupError = true;
+            CriticalStartupError = "Не удалось прочитать файл настроек: " + ex.Message;
             _checks.Add(new DiagnosticCheck("Настройки", "error", "Не удалось прочитать файл настроек."));
         }
         _settings.HiddenConfigPaths ??= [];
@@ -510,6 +514,22 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     {
         _activity.Insert(0, new Activity(text, DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture), "ok"));
         if (_activity.Count > 50) _activity.RemoveAt(_activity.Count - 1);
+    }
+
+    internal static string GetManagerDisplayVersion()
+    {
+        var assembly = typeof(DesktopSession).Assembly;
+        var informational = assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informational))
+        {
+            var plus = informational.IndexOf('+');
+            return (plus > 0 ? informational[..plus] : informational).Trim();
+        }
+
+        return assembly.GetName().Version?.ToString(3) ?? "2.0.0";
     }
 
     private static bool OwnsService(ZapretInstallation? installation, ServiceStatusInfo service) =>

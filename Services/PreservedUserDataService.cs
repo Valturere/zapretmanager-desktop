@@ -15,12 +15,9 @@ public sealed class PreservedUserDataService
 
     private readonly string _storageRoot;
 
-    public PreservedUserDataService()
+    public PreservedUserDataService(string? appDataRoot = null)
     {
-        _storageRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ZapretManager",
-            "preserved-user-data");
+        _storageRoot = AppDataPaths.GetPreservedUserDataDirectory(appDataRoot);
     }
 
     public int BackupFromInstallation(ZapretInstallation installation)

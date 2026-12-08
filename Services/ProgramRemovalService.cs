@@ -29,9 +29,7 @@ public sealed class ProgramRemovalService
             throw new InvalidOperationException("Не удалось определить папку ZapretManager для удаления.");
         }
 
-        var localDataDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ZapretManager");
+        var localDataDirectory = AppDataPaths.GetRoot();
         var programDataDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "ZapretManager");

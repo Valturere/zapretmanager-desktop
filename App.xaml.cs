@@ -70,14 +70,16 @@ public partial class App : System.Windows.Application
         try
         {
             var startHidden = e.Args.Any(arg => string.Equals(arg, "--start-hidden", StringComparison.OrdinalIgnoreCase));
-            if (e.Args.Contains("--web-ui", StringComparer.OrdinalIgnoreCase))
+            var updateAck = ParseUpdateAckContext(e.Args, startHidden);
+            if (e.Args.Contains("--web-ui", StringComparer.OrdinalIgnoreCase) || updateAck is not null)
             {
                 const string settingsPrefix = "--settings-directory=";
                 var settingsArgument = e.Args.FirstOrDefault(arg => arg.StartsWith(settingsPrefix, StringComparison.OrdinalIgnoreCase));
                 var isolatedDirectory = settingsArgument is null ? null : Path.GetFullPath(settingsArgument[settingsPrefix.Length..]);
-                var desktop = new DesktopWindow(isolatedDirectory);
+                var desktop = new DesktopWindow(isolatedDirectory, updateAck);
                 MainWindow = desktop;
                 if (!startHidden) desktop.BringToFront();
+                else desktop.ConfirmHiddenStartupIfNeeded();
                 return;
             }
             var viewModel = new MainViewModel();
@@ -173,6 +175,27 @@ public partial class App : System.Windows.Application
     private void Application_ThreadException(object sender, ThreadExceptionEventArgs e)
     {
         DialogService.ShowError(e.Exception, "Zapret Manager");
+    }
+
+    private static ZapretManager.Models.UpdateAckContext? ParseUpdateAckContext(string[] args, bool startHidden)
+    {
+        const string txPrefix = "--update-tx=";
+        const string ackPrefix = "--update-ack=";
+        var txArg = args.FirstOrDefault(arg => arg.StartsWith(txPrefix, StringComparison.OrdinalIgnoreCase));
+        var ackArg = args.FirstOrDefault(arg => arg.StartsWith(ackPrefix, StringComparison.OrdinalIgnoreCase));
+        if (txArg is null || ackArg is null)
+        {
+            return null;
+        }
+
+        var txId = txArg[txPrefix.Length..].Trim();
+        var ackPath = ackArg[ackPrefix.Length..].Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(txId) || string.IsNullOrWhiteSpace(ackPath))
+        {
+            return null;
+        }
+
+        return new ZapretManager.Models.UpdateAckContext(txId, Path.GetFullPath(ackPath), startHidden);
     }
 
     private static void TryWriteAdminTaskLog(string? path, string content)

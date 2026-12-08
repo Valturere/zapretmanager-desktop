@@ -9,4 +9,5 @@ public sealed class UpdateOperationResult
     public string? PreviousVersionBusyProcessSummary { get; init; }
     public bool ServiceWasInstalled { get; init; }
     public bool ServiceWasRunning { get; init; }
+    public IReadOnlyList<string> Warnings { get; init; } = [];
 }

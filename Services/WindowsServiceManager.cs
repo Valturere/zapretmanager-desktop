@@ -48,18 +48,113 @@ public sealed class WindowsServiceManager
         };
     }
 
+    public ServiceRegistrationSnapshot CaptureRegistrationSnapshot(
+        ZapretInstallation? installation = null,
+        string? managerExecutablePath = null)
+    {
+        using var serviceKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{ServiceName}");
+        if (serviceKey is null)
+        {
+            return ServiceRegistrationSnapshot.NotInstalled;
+        }
+
+        var isRunning = false;
+        var isStopped = true;
+        try
+        {
+            using var controller = new ServiceController(ServiceName);
+            var status = controller.Status;
+            isRunning = status == ServiceControllerStatus.Running;
+            isStopped = status == ServiceControllerStatus.Stopped;
+        }
+        catch
+        {
+        }
+
+        var imagePath = serviceKey.GetValue("ImagePath") as string;
+        var executablePath = TryExtractExecutablePath(imagePath);
+        var usesServiceHost = TryParseServiceHostArguments(imagePath, out var installationRootPath, out var profileToken);
+        var profileName = serviceKey.GetValue("zapret-discord-youtube") as string;
+
+        var belongsToInstallation = false;
+        if (installation is not null)
+        {
+            belongsToInstallation =
+                (!string.IsNullOrWhiteSpace(installationRootPath) &&
+                 string.Equals(
+                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(installationRootPath)),
+                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(installation.RootPath)),
+                     StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(executablePath) &&
+                 string.Equals(
+                     Path.GetFullPath(executablePath),
+                     Path.GetFullPath(installation.Engine.ExecutablePath),
+                     StringComparison.OrdinalIgnoreCase));
+        }
+        else if (!string.IsNullOrWhiteSpace(managerExecutablePath))
+        {
+            belongsToInstallation = usesServiceHost &&
+                !string.IsNullOrWhiteSpace(executablePath) &&
+                string.Equals(
+                    Path.GetFullPath(executablePath),
+                    Path.GetFullPath(managerExecutablePath),
+                    StringComparison.OrdinalIgnoreCase);
+        }
+
+        var isForeign = !usesServiceHost || (installation is not null && !belongsToInstallation);
+        var startType = serviceKey.GetValue("Start") is int startVal ? startVal : (int?)null;
+        var delayedAutoStart = serviceKey.GetValue("DelayedAutostart") is int delayedVal && delayedVal != 0;
+        var failureActions = serviceKey.GetValue("FailureActions") as byte[];
+        var failureFlag = serviceKey.GetValue("FailureActionsOnNonCrashFailures") is int flagVal ? flagVal : (int?)null;
+        var description = serviceKey.GetValue("Description") as string;
+
+        return new ServiceRegistrationSnapshot(
+            IsRegistered: true,
+            IsRunning: isRunning,
+            IsStopped: isStopped,
+            BelongsToInstallation: belongsToInstallation,
+            UsesManagerServiceHost: usesServiceHost,
+            IsForeignService: isForeign,
+            ImagePath: imagePath,
+            ExecutablePath: executablePath,
+            InstallationRootPath: installationRootPath,
+            ProfileToken: profileToken,
+            ProfileName: profileName,
+            StartType: startType,
+            DelayedAutoStart: delayedAutoStart,
+            FailureActions: failureActions,
+            FailureActionsOnNonCrashFailures: failureFlag,
+            Description: description);
+    }
+
     public Task InstallAsync(ZapretInstallation installation, ConfigProfile profile)
     {
         return InstallAsync(installation, profile, null);
     }
 
-    public async Task InstallAsync(ZapretInstallation installation, ConfigProfile profile, string? serviceHostExecutablePath,
-        bool startImmediately = true)
+    public async Task InstallAsync(
+        ZapretInstallation installation,
+        ConfigProfile profile,
+        string? serviceHostExecutablePath,
+        bool startImmediately = true,
+        ServiceRegistrationSnapshot? preservedRegistration = null,
+        bool configureTcpTimestamps = true)
     {
         var managerExecutablePath = GetManagerExecutablePath(serviceHostExecutablePath);
         var imagePath = BuildServiceBinaryPath(managerExecutablePath, installation.RootPath, profile.FileName);
-        await RunHiddenAsync("netsh.exe", ["interface", "tcp", "set", "global", "timestamps=enabled"]);
+        if (configureTcpTimestamps)
+        {
+            await RunHiddenAsync("netsh.exe", ["interface", "tcp", "set", "global", "timestamps=enabled"]);
+        }
+
         await RemoveAsync();
+
+        var startArg = preservedRegistration?.StartType switch
+        {
+            3 => "demand",
+            4 => "disabled",
+            _ => "auto"
+        };
 
         ProcessRunResult create = new(1, string.Empty);
         for (var attempt = 0; attempt < 8; attempt++)
@@ -73,7 +168,7 @@ public sealed class WindowsServiceManager
                 "DisplayName=",
                 "zapret",
                 "start=",
-                "auto"
+                startArg
             ]);
 
             if (create.ExitCode == 0)
@@ -95,10 +190,55 @@ public sealed class WindowsServiceManager
             throw new InvalidOperationException($"Не удалось установить службу.{Environment.NewLine}{create.Output}");
         }
 
-        await RunHiddenAsync("sc.exe", ["config", ServiceName, "start=", "delayed-auto"]);
-        await RunHiddenAsync("sc.exe", ["failure", ServiceName, "reset=", "86400", "actions=", "restart/60000/restart/120000/restart/180000"]);
-        await RunHiddenAsync("sc.exe", ["failureflag", ServiceName, "1"]);
-        await RunHiddenAsync("sc.exe", ["description", ServiceName, "Zapret DPI bypass software"]);
+        await ApplyRegistrationMetadataAsync(profile, preservedRegistration);
+
+        if (startImmediately) await StartAsync();
+    }
+
+    public async Task ApplyRegistrationMetadataAsync(ConfigProfile profile, ServiceRegistrationSnapshot? preservedRegistration = null)
+    {
+        var startType = preservedRegistration?.StartType;
+        if (startType is null || startType == 2)
+        {
+            var useDelayed = preservedRegistration is null || preservedRegistration.DelayedAutoStart;
+            await RunHiddenAsync("sc.exe", ["config", ServiceName, "start=", useDelayed ? "delayed-auto" : "auto"]);
+        }
+        else if (startType == 3)
+        {
+            await RunHiddenAsync("sc.exe", ["config", ServiceName, "start=", "demand"]);
+        }
+        else if (startType == 4)
+        {
+            await RunHiddenAsync("sc.exe", ["config", ServiceName, "start=", "disabled"]);
+        }
+
+        if (preservedRegistration?.FailureActions is { Length: > 0 } rawFailureActions)
+        {
+            try
+            {
+                using var serviceKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{ServiceName}", writable: true);
+                serviceKey?.SetValue("FailureActions", rawFailureActions, RegistryValueKind.Binary);
+                if (preservedRegistration.FailureActionsOnNonCrashFailures.HasValue)
+                {
+                    serviceKey?.SetValue("FailureActionsOnNonCrashFailures", preservedRegistration.FailureActionsOnNonCrashFailures.Value, RegistryValueKind.DWord);
+                }
+            }
+            catch
+            {
+                await RunHiddenAsync("sc.exe", ["failure", ServiceName, "reset=", "86400", "actions=", "restart/60000/restart/120000/restart/180000"]);
+                await RunHiddenAsync("sc.exe", ["failureflag", ServiceName, "1"]);
+            }
+        }
+        else
+        {
+            await RunHiddenAsync("sc.exe", ["failure", ServiceName, "reset=", "86400", "actions=", "restart/60000/restart/120000/restart/180000"]);
+            await RunHiddenAsync("sc.exe", ["failureflag", ServiceName, "1"]);
+        }
+
+        var description = string.IsNullOrWhiteSpace(preservedRegistration?.Description)
+            ? "Zapret DPI bypass software"
+            : preservedRegistration.Description;
+        await RunHiddenAsync("sc.exe", ["description", ServiceName, description]);
         await RunHiddenAsync("reg.exe",
         [
             "add",
@@ -111,8 +251,23 @@ public sealed class WindowsServiceManager
             profile.Name,
             "/f"
         ]);
+    }
 
-        if (startImmediately) await StartAsync();
+    public async Task UpdateServiceConfigurationInPlaceAsync(
+        ZapretInstallation installation,
+        ConfigProfile profile,
+        string? serviceHostExecutablePath = null,
+        ServiceRegistrationSnapshot? preservedRegistration = null)
+    {
+        var managerExecutablePath = GetManagerExecutablePath(serviceHostExecutablePath);
+        var imagePath = BuildServiceBinaryPath(managerExecutablePath, installation.RootPath, profile.FileName);
+        var configResult = await RunProcessAsync("sc.exe", ["config", ServiceName, "binPath=", imagePath]);
+        if (configResult.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"Не удалось обновить параметры службы.{Environment.NewLine}{configResult.Output}");
+        }
+
+        await ApplyRegistrationMetadataAsync(profile, preservedRegistration);
     }
 
     public Task StopAsync() => EnsureServiceStoppedAsync(ServiceName, TimeSpan.FromSeconds(20));

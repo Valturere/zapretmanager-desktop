@@ -45,11 +45,14 @@ internal static class ZapretBatchLauncher
                 if (starterProcess.HasExited && starterProcess.ExitCode != 0)
                 {
                     throw new ProfileLaunchException(
-                        $"Профиль {profile.FileName} завершился до запуска {installation.Engine.ExecutableName}. Код выхода: {starterProcess.ExitCode}.");
+                        $"Профиль {profile.FileName} завершился до запуска {installation.Engine.ExecutableName}. Код выхода: {starterProcess.ExitCode}.",
+                        ProfileLaunchFailureKind.NotStarted);
                 }
                 await Task.Delay(250, cancellationToken);
             }
-            throw new ProfileLaunchException($"Профиль {profile.FileName} не успел запустить {installation.Engine.ExecutableName}.");
+            throw new ProfileLaunchException(
+                $"Профиль {profile.FileName} не успел запустить {installation.Engine.ExecutableName}.",
+                ProfileLaunchFailureKind.Timeout);
         }
         catch
         {

@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
+using ZapretManager.Models;
 using ZapretManager.Services;
 using Forms = System.Windows.Forms;
 
@@ -40,6 +41,8 @@ public partial class DesktopWindow : Window
     };
 
     private readonly DesktopSession _session;
+    private readonly UpdateAckContext? _updateAck;
+    private bool _updateAckWritten;
     private readonly Forms.NotifyIcon _tray;
     private readonly System.Drawing.Icon? _icon;
     private readonly string _browserData;
@@ -62,15 +65,22 @@ public partial class DesktopWindow : Window
     private bool _checkingInBackground;
     private string _page = "overview";
 
-    internal DesktopWindow(string? isolatedDirectory)
+    internal DesktopWindow(string? isolatedDirectory, UpdateAckContext? updateAck = null)
     {
         InitializeComponent();
-        _browserData = Path.Combine(isolatedDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZapretManager"), "WebView2");
+        _updateAck = updateAck;
+        _browserData = Path.Combine(isolatedDirectory ?? AppDataPaths.GetRoot(), "WebView2");
         _session = new DesktopSession(isolatedDirectory is null ? new AppSettingsService() : new AppSettingsService(isolatedDirectory),
             isolatedDirectory is not null);
         _session.Changed += SendSnapshot;
         _session.Initialize();
+        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && isolatedDirectory is null)
+        {
+            new StorageCleanupService().CleanupManagerUpdateArtifacts(
+                activeManagerExecutablePath: Environment.ProcessPath,
+                activeTransactionId: updateAck?.TransactionId,
+                allowBackupExeCleanup: updateAck is null);
+        }
         SetTheme(false);
 
         _icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
@@ -106,6 +116,54 @@ public partial class DesktopWindow : Window
             MaximizeButton.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
             if (WindowState == WindowState.Minimized && _session.MinimizeToTray) RequestHide();
         };
+    }
+
+    internal void ConfirmHiddenStartupIfNeeded()
+    {
+        if (_updateAck is null || _updateAckWritten) return;
+        try
+        {
+            if (_session.HasCriticalStartupError)
+            {
+                WriteUpdateAckOnce("failed", "hidden", _session.CriticalStartupError ?? "Ошибка инициализации настроек.");
+                return;
+            }
+
+            foreach (var asset in LocalResources.Keys)
+            {
+                using var stream = typeof(DesktopWindow).Assembly.GetManifestResourceStream("DesktopAssets." + asset[1..]);
+                if (stream is null || stream.Length == 0)
+                {
+                    WriteUpdateAckOnce("failed", "hidden", $"Отсутствует встроенный ресурс интерфейса {asset}.");
+                    return;
+                }
+            }
+
+            if (!ManagerUpdateService.IsWebView2RuntimeAvailable(out _))
+            {
+                WriteUpdateAckOnce("failed", "hidden", "Microsoft Edge WebView2 Runtime не найден.");
+                return;
+            }
+
+            WriteUpdateAckOnce("ready", "hidden");
+        }
+        catch (Exception ex)
+        {
+            WriteUpdateAckOnce("failed", "hidden", ex.Message);
+        }
+    }
+
+    private void WriteUpdateAckOnce(string status, string mode, string? error = null)
+    {
+        if (_updateAck is null || _updateAckWritten) return;
+        _updateAckWritten = true;
+        try
+        {
+            ManagerUpdateService.WriteReadinessAck(_updateAck, status, DesktopSession.GetManagerDisplayVersion(), mode, error);
+        }
+        catch
+        {
+        }
     }
 
     internal void BringToFront()
@@ -215,6 +273,14 @@ public partial class DesktopWindow : Window
                     _ready = true;
                     _browser.Visibility = Visibility.Visible;
                     StartupPanel.Visibility = Visibility.Collapsed;
+                    if (_session.HasCriticalStartupError)
+                    {
+                        WriteUpdateAckOnce("failed", "visible-react", _session.CriticalStartupError ?? "Ошибка миграции настроек.");
+                    }
+                    else
+                    {
+                        WriteUpdateAckOnce("ready", "visible-react");
+                    }
                     break;
                 case "appearance" when _connected && data.TryGetProperty("theme", out var theme) &&
                                        theme.ValueKind == JsonValueKind.String:
@@ -446,6 +512,7 @@ public partial class DesktopWindow : Window
 
     private void ShowBrowserError(string message, bool needsRuntime = false)
     {
+        WriteUpdateAckOnce("failed", "visible-react", message);
         DisposeBrowser();
         _needsRuntime = needsRuntime;
         StartupMessage.Text = message;

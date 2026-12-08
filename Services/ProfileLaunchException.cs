@@ -1,3 +1,15 @@
 namespace ZapretManager.Services;
 
-internal sealed class ProfileLaunchException(string message) : InvalidOperationException(message);
+internal enum ProfileLaunchFailureKind
+{
+    NotStarted,
+    ExitedEarly,
+    Timeout
+}
+
+internal sealed class ProfileLaunchException(
+    string message,
+    ProfileLaunchFailureKind kind = ProfileLaunchFailureKind.NotStarted) : InvalidOperationException(message)
+{
+    public ProfileLaunchFailureKind Kind { get; } = kind;
+}

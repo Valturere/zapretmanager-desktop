@@ -48,12 +48,15 @@ public sealed class TgWsProxyService
     public sealed record TgWsProxyCfProxyDcResult(int DcId, bool IsSuccess, string Message);
     public sealed record TgWsProxyCfProxyTestResult(string? Domain, IReadOnlyList<TgWsProxyCfProxyDcResult> Results, bool UsedCustomDomain);
 
+    private readonly string? _appDataRootOverride;
+
+    public TgWsProxyService(string? appDataRoot = null)
+    {
+        _appDataRootOverride = appDataRoot;
+    }
+
     public string ManagedComponentDirectoryPath =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ZapretManager",
-            "Components",
-            "TgWsProxy");
+        AppDataPaths.GetManagedTgWsProxyDirectory(_appDataRootOverride);
 
     public string ManagedExecutablePath => Path.Combine(ManagedComponentDirectoryPath, "TgWsProxy.exe");
 
@@ -345,7 +348,8 @@ public sealed class TgWsProxyService
             root["html_url"]?.GetValue<string>()?.Trim() ?? LatestReleasePageUrl,
             publishedAt,
             asset?.BrowserDownloadUrl,
-            asset?.Name);
+            asset?.Name,
+            asset?.Digest);
     }
 
     private async Task<TgWsProxyReleaseInfo> GetReleaseInfoFromHtmlAsync(string? currentVersion, CancellationToken cancellationToken)
@@ -369,7 +373,8 @@ public sealed class TgWsProxyService
             $"https://github.com/Flowseal/tg-ws-proxy/releases/tag/{tagName}",
             publishedAt: null,
             asset?.BrowserDownloadUrl,
-            asset?.Name);
+            asset?.Name,
+            asset?.Digest);
     }
 
     private TgWsProxyReleaseInfo BuildReleaseInfo(
@@ -378,7 +383,8 @@ public sealed class TgWsProxyService
         string releasePageUrl,
         DateTimeOffset? publishedAt,
         string? downloadUrl,
-        string? assetFileName)
+        string? assetFileName,
+        string? downloadDigest = null)
     {
         var normalizedCurrentVersion = NormalizeVersion(currentVersion);
         var isInstalled = !string.IsNullOrWhiteSpace(normalizedCurrentVersion);
@@ -396,6 +402,7 @@ public sealed class TgWsProxyService
             ReleasePageUrl = releasePageUrl,
             DownloadUrl = downloadUrl,
             AssetFileName = assetFileName,
+            DownloadDigest = downloadDigest,
             PublishedAt = publishedAt,
             IsUpdateAvailable = isUpdateAvailable
         };
@@ -404,29 +411,151 @@ public sealed class TgWsProxyService
     public async Task<string> DownloadReleaseAsync(
         string downloadUrl,
         string latestVersion,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? expectedDigest = null)
     {
         if (string.IsNullOrWhiteSpace(downloadUrl))
         {
             throw new InvalidOperationException("Не указана ссылка для скачивания TG WS Proxy.");
         }
 
+        var stagingDir = Path.Combine(AppDataPaths.GetTempWorkDirectory(), $"tg-ws-proxy-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDir);
+        var tempPath = Path.Combine(stagingDir, $"tg-ws-proxy-{NormalizeVersion(latestVersion)}.exe");
         try
         {
-            Directory.CreateDirectory(ManagedComponentDirectoryPath);
-            var tempPath = Path.Combine(
-                ManagedComponentDirectoryPath,
-                $"tg-ws-proxy-{NormalizeVersion(latestVersion)}-{Guid.NewGuid():N}.exe");
+            await using (var sourceStream = await HttpClient.GetStreamAsync(downloadUrl, cancellationToken))
+            await using (var targetStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await sourceStream.CopyToAsync(targetStream, cancellationToken);
+                await targetStream.FlushAsync(cancellationToken);
+                targetStream.Flush(flushToDisk: true);
+            }
 
-            await using var sourceStream = await HttpClient.GetStreamAsync(downloadUrl, cancellationToken);
-            await using var targetStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            await sourceStream.CopyToAsync(targetStream, cancellationToken);
-            await targetStream.FlushAsync(cancellationToken);
+            await PortableExecutableValidator.VerifySha256DigestAsync(tempPath, expectedDigest, cancellationToken);
             return tempPath;
         }
-        catch (Exception ex) when (NetworkErrorTranslator.IsNetworkException(ex))
+        catch (Exception ex) when (NetworkErrorTranslator.IsNetworkException(ex) && !cancellationToken.IsCancellationRequested)
         {
+            StorageCleanupService.TryDeleteDirectoryWithin(stagingDir, AppDataPaths.GetTempWorkDirectory());
             throw NetworkErrorTranslator.CreateGitHubException(ex, "Скачивание TG WS Proxy");
+        }
+        catch
+        {
+            StorageCleanupService.TryDeleteDirectoryWithin(stagingDir, AppDataPaths.GetTempWorkDirectory());
+            throw;
+        }
+    }
+
+    internal async Task TransactionalReplaceOrRollbackAsync(
+        string stagedExecutablePath,
+        string targetExecutablePath,
+        TgWsProxyStateSnapshot priorState,
+        bool validatePe = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(stagedExecutablePath) || !File.Exists(stagedExecutablePath))
+        {
+            throw new InvalidOperationException("Не найден подготовленный файл TG WS Proxy.");
+        }
+
+        if (validatePe)
+        {
+            PortableExecutableValidator.ValidateWindowsExecutable(stagedExecutablePath, requireMatchingOsArchitecture: true);
+        }
+
+        var normalizedTargetPath = Path.GetFullPath(targetExecutablePath);
+        var targetDirectory = Path.GetDirectoryName(normalizedTargetPath)
+            ?? throw new InvalidOperationException("Не удалось определить папку установки TG WS Proxy.");
+        var backupPath = normalizedTargetPath + ".old";
+
+        if (priorState.WasRunning && !string.IsNullOrWhiteSpace(priorState.ExecutablePath))
+        {
+            Stop(priorState.ExecutablePath, TimeSpan.FromSeconds(6));
+            await Task.Delay(350, cancellationToken);
+            if (IsRunning(priorState.ExecutablePath))
+            {
+                throw new InvalidOperationException("Не удалось остановить запущенный TG WS Proxy перед заменой файла.");
+            }
+        }
+
+        var replaced = false;
+        try
+        {
+            await InstallDownloadedReleaseAsync(stagedExecutablePath, normalizedTargetPath, cancellationToken);
+            replaced = true;
+
+            // Preserve exact autostart command (including --portable if previously registered).
+            if (priorState.AutoStartEnabled && !string.IsNullOrWhiteSpace(priorState.AutoStartRawCommand))
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(AutoStartRunKeyPath);
+                if (key is not null)
+                {
+                    RemoveAutoStartValues(key);
+                    var preservePortable = priorState.AutoStartRawCommand.EndsWith(" --portable", StringComparison.OrdinalIgnoreCase);
+                    key.SetValue(
+                        PrimaryAutoStartValueName,
+                        BuildAutoStartCommand(normalizedTargetPath) + (preservePortable ? " --portable" : string.Empty),
+                        RegistryValueKind.String);
+                }
+            }
+
+            if (priorState.WasRunning)
+            {
+                Start(normalizedTargetPath);
+                var confirmed = false;
+                for (var attempt = 0; attempt < 8; attempt++)
+                {
+                    await Task.Delay(250, cancellationToken);
+                    if (IsRunning(normalizedTargetPath))
+                    {
+                        confirmed = true;
+                        break;
+                    }
+                }
+
+                if (!confirmed)
+                {
+                    throw new InvalidOperationException("Новый TG WS Proxy не подтвердил запуск после замены EXE.");
+                }
+            }
+
+            new StorageCleanupService().CleanupTgWsProxyTempFiles(targetDirectory);
+        }
+        catch
+        {
+            if (replaced && File.Exists(backupPath))
+            {
+                try
+                {
+                    Stop(normalizedTargetPath, TimeSpan.FromSeconds(5));
+                    var rollbackTemp = normalizedTargetPath + ".rollback-" + Guid.NewGuid().ToString("N") + ".tmp";
+                    File.Copy(backupPath, rollbackTemp, overwrite: true);
+                    try
+                    {
+                        File.Replace(rollbackTemp, normalizedTargetPath, destinationBackupFileName: null);
+                    }
+                    finally
+                    {
+                        TryDeleteFile(rollbackTemp);
+                    }
+
+                    if (priorState.ConfigBytesBackup is not null && !string.IsNullOrWhiteSpace(priorState.ConfigPath))
+                    {
+                        AtomicFile.Write(priorState.ConfigPath, priorState.ConfigBytesBackup);
+                    }
+
+                    if (priorState.WasRunning)
+                    {
+                        Start(normalizedTargetPath);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            throw;
         }
     }
 
@@ -1225,7 +1354,8 @@ public sealed class TgWsProxyService
             .Where(static asset => asset is not null)
             .Select(static asset => new ReleaseAsset(
                 asset!["name"]?.GetValue<string>()?.Trim() ?? string.Empty,
-                asset["browser_download_url"]?.GetValue<string>()?.Trim() ?? string.Empty))
+                asset["browser_download_url"]?.GetValue<string>()?.Trim() ?? string.Empty,
+                asset["digest"]?.GetValue<string>()?.Trim()))
             .Where(static asset => !string.IsNullOrWhiteSpace(asset.Name) && !string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl))
             .ToList();
 
@@ -1244,7 +1374,8 @@ public sealed class TgWsProxyService
             .Where(href => !string.IsNullOrWhiteSpace(href))
             .Select(href => new ReleaseAsset(
                 Path.GetFileName(Uri.UnescapeDataString(href)),
-                "https://github.com" + href))
+                "https://github.com" + href,
+                null))
             .ToList();
 
         return assets.FirstOrDefault(asset => string.Equals(asset.Name, WindowsAssetName, StringComparison.OrdinalIgnoreCase));
@@ -1327,5 +1458,5 @@ public sealed class TgWsProxyService
         }
     }
 
-    private sealed record ReleaseAsset(string Name, string BrowserDownloadUrl);
+    private sealed record ReleaseAsset(string Name, string BrowserDownloadUrl, string? Digest);
 }

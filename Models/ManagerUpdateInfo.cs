@@ -10,6 +10,8 @@ public sealed class ManagerUpdateInfo
 
     public string? AssetFileName { get; init; }
 
+    public string? DownloadDigest { get; init; }
+
     public string? ReleasePageUrl { get; init; }
 
     public bool IsUpdateAvailable { get; init; }

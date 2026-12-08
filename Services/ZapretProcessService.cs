@@ -19,7 +19,8 @@ public sealed class ZapretProcessService
             if (process.HasExited)
             {
                 throw new ProfileLaunchException(
-                    $"Профиль {profile.FileName}: {installation.Engine.ExecutableName} завершился с кодом {process.ExitCode}.");
+                    $"Профиль {profile.FileName}: {installation.Engine.ExecutableName} завершился с кодом {process.ExitCode}.",
+                    ProfileLaunchFailureKind.ExitedEarly);
             }
             return;
         }
@@ -135,7 +136,7 @@ public sealed class ZapretProcessService
 
         var state = shouldBeRunning ? "не запустился" : "не остановился";
         var message = $"{installation.Engine.ExecutableName} {state} вовремя.";
-        if (shouldBeRunning) throw new ProfileLaunchException(message);
+        if (shouldBeRunning) throw new ProfileLaunchException(message, ProfileLaunchFailureKind.Timeout);
         throw new TimeoutException(message);
     }
 
