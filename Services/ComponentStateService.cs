@@ -219,10 +219,14 @@ internal sealed class ComponentStateService
             }
             else
             {
+                var hostExecutable = !string.IsNullOrWhiteSpace(priorState.Service.ExecutablePath) &&
+                                     File.Exists(priorState.Service.ExecutablePath)
+                    ? priorState.Service.ExecutablePath
+                    : null;
                 await _serviceManager.InstallAsync(
                     installation,
                     targetProfile,
-                    serviceHostExecutablePath: null,
+                    serviceHostExecutablePath: hostExecutable,
                     startImmediately: priorState.Service.IsRunning,
                     preservedRegistration: priorState.Service,
                     configureTcpTimestamps: false);

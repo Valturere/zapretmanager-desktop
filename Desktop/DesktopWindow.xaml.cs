@@ -203,6 +203,7 @@ public partial class DesktopWindow : Window
         {
             await _browserExit;
             if (!ReferenceEquals(view, _browser)) return;
+            ManagerUpdateService.EnsureWebView2LoaderConfigured();
             var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: _browserData);
             if (!ReferenceEquals(view, _browser)) return;
             await view.EnsureCoreWebView2Async(environment);
@@ -253,7 +254,7 @@ public partial class DesktopWindow : Window
         {
             if (ReferenceEquals(view, _browser)) ShowBrowserError("Для запуска нужен Microsoft Edge WebView2 Runtime.", true);
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             if (ReferenceEquals(view, _browser)) ShowBrowserError(ex.Message);
         }

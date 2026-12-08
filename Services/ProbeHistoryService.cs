@@ -25,7 +25,13 @@ internal sealed class ProbeHistoryService
 
         try
         {
-            return JsonSerializer.Deserialize<List<PersistedProbeRun>>(File.ReadAllBytes(_historyPath), JsonOptions) ?? [];
+            ReadOnlySpan<byte> bytes = File.ReadAllBytes(_historyPath);
+            if (bytes.StartsWith("\uFEFF"u8))
+            {
+                bytes = bytes[3..];
+            }
+
+            return JsonSerializer.Deserialize<List<PersistedProbeRun>>(bytes, JsonOptions) ?? [];
         }
         catch
         {

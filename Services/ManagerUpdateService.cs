@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -259,10 +260,67 @@ public sealed class ManagerUpdateService
         }
     }
 
+    private static readonly object WebView2LoaderLock = new();
+    private static bool _webView2LoaderConfigured;
+
+    internal static void EnsureWebView2LoaderConfigured()
+    {
+        if (_webView2LoaderConfigured)
+        {
+            return;
+        }
+
+        lock (WebView2LoaderLock)
+        {
+            if (_webView2LoaderConfigured)
+            {
+                return;
+            }
+
+            _webView2LoaderConfigured = true;
+            try
+            {
+                var archFolder = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "win-arm64" : "win-x64";
+                var candidates = new List<string>();
+                if (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string searchDirs)
+                {
+                    candidates.AddRange(searchDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                }
+
+                if (!string.IsNullOrWhiteSpace(AppContext.BaseDirectory))
+                {
+                    candidates.Add(AppContext.BaseDirectory);
+                }
+
+                foreach (var rawDir in candidates)
+                {
+                    if (string.IsNullOrWhiteSpace(rawDir)) continue;
+                    var dir = rawDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (File.Exists(Path.Combine(dir, "WebView2Loader.dll")))
+                    {
+                        CoreWebView2Environment.SetLoaderDllFolderPath(dir);
+                        return;
+                    }
+
+                    var nested = Path.Combine(dir, "runtimes", archFolder, "native");
+                    if (File.Exists(Path.Combine(nested, "WebView2Loader.dll")))
+                    {
+                        CoreWebView2Environment.SetLoaderDllFolderPath(nested);
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
     internal static bool IsWebView2RuntimeAvailable(out string? runtimeVersion)
     {
         try
         {
+            EnsureWebView2LoaderConfigured();
             runtimeVersion = CoreWebView2Environment.GetAvailableBrowserVersionString();
             return !string.IsNullOrWhiteSpace(runtimeVersion);
         }
@@ -346,6 +404,11 @@ public sealed class ManagerUpdateService
             File.Copy(liveSettingsPath, settingsBackupPath, overwrite: true);
         }
 
+        var serviceHostedByTarget = serviceSnapshot.IsRegistered &&
+            serviceSnapshot.UsesManagerServiceHost &&
+            !string.IsNullOrWhiteSpace(serviceSnapshot.ExecutablePath) &&
+            string.Equals(Path.GetFullPath(serviceSnapshot.ExecutablePath), fullTarget, StringComparison.OrdinalIgnoreCase);
+
         var transaction = new ManagerUpdateTransaction(
             TransactionId: transactionId,
             ExpectedVersion: NormalizeVersion(expectedVersion),
@@ -358,8 +421,8 @@ public sealed class ManagerUpdateService
             LogPath: logPath,
             RestoreHiddenInTray: restoreHiddenInTray,
             ServiceInstalled: serviceSnapshot.IsRegistered,
-            ServiceBelongsToTargetExecutable: serviceSnapshot.IsRegistered && serviceSnapshot.BelongsToInstallation && serviceSnapshot.UsesManagerServiceHost,
-            ServiceWasRunning: serviceSnapshot.IsRegistered && serviceSnapshot.BelongsToInstallation && serviceSnapshot.IsRunning,
+            ServiceBelongsToTargetExecutable: serviceHostedByTarget,
+            ServiceWasRunning: serviceHostedByTarget && serviceSnapshot.IsRunning,
             ServiceName: WindowsServiceManager.ServiceName,
             CreatedAtUtc: DateTimeOffset.UtcNow);
 

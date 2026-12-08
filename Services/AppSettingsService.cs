@@ -48,10 +48,19 @@ public sealed class AppSettingsService
 
     internal AppSettings LoadForMigration()
     {
-        return File.Exists(_settingsPath)
-            ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllBytes(_settingsPath), JsonOptions)
-                ?? throw new InvalidDataException("Файл настроек пуст.")
-            : new AppSettings();
+        if (!File.Exists(_settingsPath))
+        {
+            return new AppSettings();
+        }
+
+        ReadOnlySpan<byte> bytes = File.ReadAllBytes(_settingsPath);
+        if (bytes.StartsWith("\uFEFF"u8))
+        {
+            bytes = bytes[3..];
+        }
+
+        return JsonSerializer.Deserialize<AppSettings>(bytes, JsonOptions)
+            ?? throw new InvalidDataException("Файл настроек пуст.");
     }
 
     internal void SaveMigrated(AppSettings settings)

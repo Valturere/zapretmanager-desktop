@@ -314,18 +314,32 @@ public sealed class ZapretWindowsService : ServiceBase
                 .GetAwaiter()
                 .GetResult();
             _process.EnableRaisingEvents = true;
-            _process.Exited += Process_Exited;
             ZapretServiceLogger.Info($"winws.exe успешно запущен. PID {_process.Id}.");
 
             Thread.Sleep(450);
             if (_process.HasExited)
             {
-                var exitCode = _process.ExitCode;
+                int? exitCode = null;
+                try { exitCode = _process.ExitCode; } catch { }
                 _lastObservedExitCode = exitCode;
                 _lastObservedExitTime = DateTime.Now;
-                ZapretServiceLogger.Warning($"winws.exe завершился сразу после старта. Код выхода: {exitCode}. Попытка {_launchAttempt}.");
+                ZapretServiceLogger.Warning($"winws.exe завершился сразу после старта. Код выхода: {exitCode?.ToString() ?? "неизвестно"}. Попытка {_launchAttempt}.");
                 DisposeProcess();
-                throw new InvalidOperationException($"winws.exe завершился сразу после старта. Код выхода: {exitCode}.");
+                if (_launchAttempt == 1 && (exitCode == unchecked((int)0xC0000142) || exitCode is null))
+                {
+                    ZapretServiceLogger.Warning("Повторяем запуск winws.exe через 1.5 сек после раннего завершения.");
+                    SleepWithServiceHint(TimeSpan.FromMilliseconds(1500), _requestAdditionalTime);
+                    StartCore();
+                    return;
+                }
+
+                throw new InvalidOperationException($"winws.exe завершился сразу после старта. Код выхода: {exitCode?.ToString() ?? "неизвестно"}.");
+            }
+
+            _process.Exited += Process_Exited;
+            if (_process.HasExited)
+            {
+                Process_Exited(_process, EventArgs.Empty);
             }
         }
 
