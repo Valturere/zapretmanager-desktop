@@ -33,7 +33,8 @@ public partial class DesktopWindow : Window
         ["zapret"] = "https://github.com/Flowseal/zapret-discord-youtube/releases",
         ["telegram"] = "https://github.com/Flowseal/tg-ws-proxy/releases",
         ["guide"] = "https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfProxy.md",
-        ["license"] = "https://www.gnu.org/licenses/gpl-3.0.html",
+        ["license"] = "https://github.com/Valturere/zapretmanager-desktop/blob/main/LICENSE",
+        ["dotnetNotices"] = "https://github.com/dotnet/runtime/blob/main/THIRD-PARTY-NOTICES.TXT",
         ["flowsealZapret"] = "https://github.com/Flowseal/zapret-discord-youtube",
         ["flowsealTelegram"] = "https://github.com/Flowseal/tg-ws-proxy",
         ["bolvanZapret"] = "https://github.com/bol-van/zapret",
@@ -54,9 +55,14 @@ public partial class DesktopWindow : Window
     private readonly string _browserData;
     private readonly DispatcherTimer _poll = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer _scheduledUpdates = new() { Interval = TimeSpan.FromSeconds(30) };
+    private readonly DispatcherTimer _bootUpdateTimer = new() { Interval = TimeSpan.FromSeconds(2.5) };
+    private readonly SemaphoreSlim _settingsRequestGate = new(1, 1);
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Dictionary<Guid, CancellationTokenSource> _requests = [];
     private WebView2? _browser;
+    private CancellationTokenSource? _browserInitCts;
+    private Action? _browserCleanup;
+    private DispatcherTimer? _releaseTimer;
     private Task _browserExit = Task.CompletedTask;
     private Guid? _activeOperation;
     private string? _activeName;
@@ -97,7 +103,7 @@ public partial class DesktopWindow : Window
         }
         SetTheme(false);
 
-        _icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
+        _icon = LoadTrayIcon();
         var trayMenu = new Forms.ContextMenuStrip();
         trayMenu.Opening += (_, _) => RebuildTrayMenu(trayMenu);
         RebuildTrayMenu(trayMenu);
@@ -117,14 +123,13 @@ public partial class DesktopWindow : Window
             }
         };
         _session.UpdateAvailable += message => _tray.ShowBalloonTip(5000, "ZapretManager", message, Forms.ToolTipIcon.Info);
-        _scheduledUpdates.Tick += async (_, _) =>
+        _bootUpdateTimer.Tick += async (_, _) =>
         {
-            if (_activeOperation is not null || _checkingInBackground || !_session.ShouldCheckAutomatically) return;
-            _checkingInBackground = true;
-            try { await _session.CheckScheduledUpdatesAsync(_shutdown.Token); }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or JsonException or UnauthorizedAccessException) { }
-            finally { _checkingInBackground = false; }
+            _bootUpdateTimer.Stop();
+            await TryRunScheduledUpdateCheckAsync();
         };
+        _bootUpdateTimer.Start();
+        _scheduledUpdates.Tick += async (_, _) => await TryRunScheduledUpdateCheckAsync();
         _scheduledUpdates.Start();
         _poll.Tick += (_, _) =>
         {
@@ -214,6 +219,10 @@ public partial class DesktopWindow : Window
         }
         var view = new WebView2 { Visibility = Visibility.Hidden, DefaultBackgroundColor = BrowserBackground };
         _browser = view;
+        _browserInitCts?.Cancel();
+        _browserInitCts?.Dispose();
+        var initCts = new CancellationTokenSource();
+        _browserInitCts = initCts;
         BrowserHost.Children.Add(view);
         try
         {
@@ -228,17 +237,19 @@ public partial class DesktopWindow : Window
             web.Settings.AreDevToolsEnabled = false;
             web.Settings.AreHostObjectsAllowed = false;
             web.Settings.AreDefaultContextMenusEnabled = false;
-            web.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            web.Settings.AreBrowserAcceleratorKeysEnabled = true;
+            web.Settings.IsZoomControlEnabled = false;
+            web.Settings.IsPinchZoomEnabled = false;
             web.Settings.IsStatusBarEnabled = false;
             web.Settings.IsPasswordAutosaveEnabled = false;
             web.Settings.IsGeneralAutofillEnabled = false;
-            web.NavigationStarting += (_, args) => args.Cancel = args.Uri != Entry;
-            web.FrameNavigationStarting += (_, args) => args.Cancel = true;
-            web.NewWindowRequested += (_, args) => args.Handled = true;
-            web.DownloadStarting += (_, args) => args.Cancel = true;
-            web.PermissionRequested += (_, args) => args.State = CoreWebView2PermissionState.Deny;
-            web.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
-            web.WebResourceRequested += (_, args) =>
+
+            EventHandler<CoreWebView2NavigationStartingEventArgs> onNavStarting = (_, args) => args.Cancel = args.Uri != Entry;
+            EventHandler<CoreWebView2NavigationStartingEventArgs> onFrameNavStarting = (_, args) => args.Cancel = true;
+            EventHandler<CoreWebView2NewWindowRequestedEventArgs> onNewWindow = (_, args) => args.Handled = true;
+            EventHandler<CoreWebView2DownloadStartingEventArgs> onDownload = (_, args) => args.Cancel = true;
+            EventHandler<CoreWebView2PermissionRequestedEventArgs> onPermission = (_, args) => args.State = CoreWebView2PermissionState.Deny;
+            EventHandler<CoreWebView2WebResourceRequestedEventArgs> onResource = (_, args) =>
             {
                 if (!AllowedResource(args.Request.Uri) || args.Request.Method != "GET")
                 {
@@ -254,15 +265,75 @@ public partial class DesktopWindow : Window
                         $"Content-Type: {LocalResources[name]}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n" +
                         "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
             };
-            web.WebMessageReceived += ReceiveMessage;
-            web.NavigationCompleted += (_, args) =>
+            EventHandler<CoreWebView2NavigationCompletedEventArgs> onNavCompleted = (_, args) =>
             {
                 if (!ReferenceEquals(view, _browser)) return;
                 if (args.IsSuccess) view.Visibility = Visibility.Visible;
                 else ShowBrowserError("Не удалось открыть локальный интерфейс.");
             };
+
+            System.Windows.Input.KeyEventHandler onPreviewKeyDown = (_, args) =>
+            {
+                var key = args.Key == System.Windows.Input.Key.System ? args.SystemKey : args.Key;
+                var mods = System.Windows.Input.Keyboard.Modifiers;
+                var ctrlOnly = mods.HasFlag(System.Windows.Input.ModifierKeys.Control) && !mods.HasFlag(System.Windows.Input.ModifierKeys.Alt);
+                if (ctrlOnly && (key == System.Windows.Input.Key.F || key == System.Windows.Input.Key.S))
+                {
+                    args.Handled = true;
+                    var action = key == System.Windows.Input.Key.F ? "find" : "save";
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (_ready && ReferenceEquals(view, _browser) && view.CoreWebView2 is { } activeWeb)
+                        {
+                            Send(activeWeb, new { type = "shortcut", action });
+                        }
+                    });
+                    return;
+                }
+                if (key is System.Windows.Input.Key.F3 or System.Windows.Input.Key.F5 or System.Windows.Input.Key.F7 or System.Windows.Input.Key.F12
+                        or System.Windows.Input.Key.BrowserBack or System.Windows.Input.Key.BrowserForward or System.Windows.Input.Key.BrowserRefresh ||
+                    (ctrlOnly && key is System.Windows.Input.Key.R or System.Windows.Input.Key.P or System.Windows.Input.Key.G
+                        or System.Windows.Input.Key.H or System.Windows.Input.Key.J or System.Windows.Input.Key.D
+                        or System.Windows.Input.Key.U or System.Windows.Input.Key.O or System.Windows.Input.Key.N
+                        or System.Windows.Input.Key.T or System.Windows.Input.Key.W))
+                {
+                    args.Handled = true;
+                }
+            };
+
+            view.PreviewKeyDown += onPreviewKeyDown;
+            web.NavigationStarting += onNavStarting;
+            web.FrameNavigationStarting += onFrameNavStarting;
+            web.NewWindowRequested += onNewWindow;
+            web.DownloadStarting += onDownload;
+            web.PermissionRequested += onPermission;
+            web.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
+            web.WebResourceRequested += onResource;
+            web.WebMessageReceived += ReceiveMessage;
+            web.NavigationCompleted += onNavCompleted;
+
+            _browserCleanup = () =>
+            {
+                view.PreviewKeyDown -= onPreviewKeyDown;
+                web.NavigationStarting -= onNavStarting;
+                web.FrameNavigationStarting -= onFrameNavStarting;
+                web.NewWindowRequested -= onNewWindow;
+                web.DownloadStarting -= onDownload;
+                web.PermissionRequested -= onPermission;
+                web.WebResourceRequested -= onResource;
+                web.WebMessageReceived -= ReceiveMessage;
+                web.NavigationCompleted -= onNavCompleted;
+            };
+
             web.Navigate(Entry);
-            await Task.Delay(TimeSpan.FromSeconds(12));
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12), initCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
             if (ReferenceEquals(view, _browser) && !_ready)
                 ShowBrowserError("Интерфейс не подтвердил готовность.");
         }
@@ -306,6 +377,7 @@ public partial class DesktopWindow : Window
                     break;
                 case "ready" when _connected && !_ready:
                     _ready = true;
+                    _browserInitCts?.Cancel();
                     _browser.Visibility = Visibility.Visible;
                     StartupPanel.Visibility = Visibility.Collapsed;
                     if (_session.HasCriticalStartupError)
@@ -324,6 +396,8 @@ public partial class DesktopWindow : Window
                 case "releaseResponse" when _releasePending && data.TryGetProperty("request", out var id) &&
                                             id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var number) && number == _releaseId:
                     _releasePending = false;
+                    _releaseTimer?.Stop();
+                    _releaseTimer = null;
                     if (data.TryGetProperty("page", out var page) && page.ValueKind == JsonValueKind.String &&
                         Pages.Contains(page.GetString()!))
                     {
@@ -376,8 +450,12 @@ public partial class DesktopWindow : Window
             Send(web, new Response("response", id, stopped, null, stopped ? null : "Проверка не запущена."));
             return;
         }
-        var nonBlocking = operation is "loadZapretReleases" or "readList" or "readTelegramLog" or "readLicenses" or "openFolder" or "openTelegramLink";
-        if ((!nonBlocking && (_activeOperation is not null || _checkingInBackground)) || _requests.Count >= 8)
+        var serializedSettings = operation is "saveGeneral" or "saveTelegram";
+        var nonBlocking = serializedSettings || operation is
+            "loadZapretReleases" or "readList" or "openList" or "readListChunk" or "checkListStatus" or
+            "openListInNotepad" or "beginSaveList" or "appendSaveListChunk" or "readTelegramLog" or
+            "readLicenses" or "openFolder" or "openTelegramLink";
+        if ((!nonBlocking && _activeOperation is not null) || _requests.Count >= 12)
         {
             Send(web, new Response("response", id, false, null, "Дождитесь завершения текущей операции."));
             return;
@@ -385,8 +463,14 @@ public partial class DesktopWindow : Window
 
         using var cancellation = new CancellationTokenSource();
         _requests.Add(id, cancellation);
+        var settingsAcquired = false;
         try
         {
+            if (serializedSettings)
+            {
+                await _settingsRequestGate.WaitAsync(cancellation.Token);
+                settingsAcquired = true;
+            }
             if (!nonBlocking)
             {
                 _activeOperation = id;
@@ -409,6 +493,7 @@ public partial class DesktopWindow : Window
                     "saveSettings" => "Сохранение настроек",
                     "saveTelegram" => "Сохранение настроек TG WS Proxy",
                     "saveTargetGroups" => "Сохранение групп целей",
+                    "saveList" or "commitSaveList" => "Сохранение списка",
                     "maintenance" => "Выполнение обслуживания",
                     _ => "Выполняется операция"
                 };
@@ -416,6 +501,10 @@ public partial class DesktopWindow : Window
             }
             var result = await _session.ExecuteAsync(operation, message.Request.Payload, cancellation.Token);
             Send(web, new Response("response", id, true, result, null));
+            if (serializedSettings)
+            {
+                SendSnapshot();
+            }
         }
         catch (Exception ex)
         {
@@ -433,6 +522,10 @@ public partial class DesktopWindow : Window
         }
         finally
         {
+            if (settingsAcquired)
+            {
+                _settingsRequestGate.Release();
+            }
             _requests.Remove(id);
             if (!nonBlocking)
             {
@@ -442,6 +535,23 @@ public partial class DesktopWindow : Window
                 _session.RefreshRuntime();
                 SendSnapshot();
             }
+        }
+    }
+
+    private async Task TryRunScheduledUpdateCheckAsync()
+    {
+        if (_closing || _checkingInBackground || !_session.ShouldCheckAutomatically) return;
+        _checkingInBackground = true;
+        try
+        {
+            await _session.CheckScheduledUpdatesAsync(_shutdown.Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or JsonException or UnauthorizedAccessException)
+        {
+        }
+        finally
+        {
+            _checkingInBackground = false;
         }
     }
 
@@ -474,12 +584,18 @@ public partial class DesktopWindow : Window
         _releasePending = true;
         var id = ++_releaseId;
         Send(web, new { type = "prepareRelease", request = id });
+        _releaseTimer?.Stop();
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            if (_releaseId == id) _releasePending = false;
+            if (_releaseId == id)
+            {
+                _releasePending = false;
+                if (ReferenceEquals(_releaseTimer, timer)) _releaseTimer = null;
+            }
         };
+        _releaseTimer = timer;
         timer.Start();
     }
 
@@ -495,7 +611,7 @@ public partial class DesktopWindow : Window
     {
         menu.Items.Clear();
         var state = _session.GetTrayState();
-        var busy = _activeOperation is not null || _checkingInBackground;
+        var busy = _activeOperation is not null;
 
         menu.Items.Add("Открыть ZapretManager", null, (_, _) => Dispatcher.Invoke(BringToFront));
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -579,7 +695,7 @@ public partial class DesktopWindow : Window
 
             menu.Items.Add(dnsMenu);
 
-            var updateItem = new Forms.ToolStripMenuItem("Проверить обновления") { Enabled = !busy };
+            var updateItem = new Forms.ToolStripMenuItem("Проверить обновления") { Enabled = !busy && !_checkingInBackground };
             updateItem.Click += (_, _) => _ = RunTrayActionAsync("Проверка обновлений", async token =>
             {
                 var summary = await _session.CheckUpdatesFromTrayAsync(token);
@@ -596,7 +712,7 @@ public partial class DesktopWindow : Window
 
     private async Task RunTrayActionAsync(string label, Func<CancellationToken, Task> action)
     {
-        if (_activeOperation is not null || _checkingInBackground || _closing)
+        if (_activeOperation is not null || _closing)
         {
             _tray.ShowBalloonTip(4000, "ZapretManager", "Дождитесь завершения текущей операции.", Forms.ToolTipIcon.Info);
             return;
@@ -663,10 +779,14 @@ public partial class DesktopWindow : Window
         _closing = true;
         _poll.Stop();
         _scheduledUpdates.Stop();
+        _bootUpdateTimer.Stop();
+        _releaseTimer?.Stop();
+        _releaseTimer = null;
         _shutdown.Cancel();
         _shutdown.Dispose();
         foreach (var cancellation in _requests.Values.ToArray()) cancellation.Cancel();
         DisposeBrowser();
+        _settingsRequestGate.Dispose();
         _tray.Visible = false;
         _tray.ContextMenuStrip?.Dispose();
         _tray.Dispose();
@@ -683,11 +803,18 @@ public partial class DesktopWindow : Window
         _connected = false;
         _ready = false;
         _releasePending = false;
+        _releaseTimer?.Stop();
+        _releaseTimer = null;
+        _browserInitCts?.Cancel();
+        _browserInitCts?.Dispose();
+        _browserInitCts = null;
+        var cleanup = _browserCleanup;
+        _browserCleanup = null;
         if (_browser is not { } view) return;
         _browser = null;
         if (view.CoreWebView2 is { } web)
         {
-            web.WebMessageReceived -= ReceiveMessage;
+            try { cleanup?.Invoke(); } catch { }
             _browserExit = WaitForBrowserExitAsync(web.Environment, web.BrowserProcessId);
         }
         BrowserHost.Children.Remove(view);
@@ -730,6 +857,7 @@ public partial class DesktopWindow : Window
         if (_switchingToLegacy || _closing || _updateAck is not null) return;
         _switchingToLegacy = true;
         _poll.Stop();
+        _bootUpdateTimer.Stop();
         _scheduledUpdates.Stop();
         DisposeBrowser();
         _tray.Visible = false;
@@ -766,6 +894,26 @@ public partial class DesktopWindow : Window
     private System.Drawing.Color BrowserBackground => _light
         ? System.Drawing.Color.FromArgb(248, 248, 246)
         : System.Drawing.Color.FromArgb(23, 24, 25);
+
+    private static System.Drawing.Icon? LoadTrayIcon()
+    {
+        try
+        {
+            var resource = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/Assets/zapret-manager.ico"));
+            if (resource is not null)
+            {
+                using var stream = resource.Stream;
+                return new System.Drawing.Icon(stream, Forms.SystemInformation.SmallIconSize);
+            }
+        }
+        catch
+        {
+        }
+
+        return string.IsNullOrWhiteSpace(Environment.ProcessPath)
+            ? null
+            : System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath);
+    }
 
     private static System.Windows.Media.Brush ColorBrush(string hex)
         => (System.Windows.Media.Brush)new BrushConverter().ConvertFromString(hex)!;

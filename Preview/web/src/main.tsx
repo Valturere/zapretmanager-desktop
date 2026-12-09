@@ -7,6 +7,13 @@ import './styles/layout.css';
 import './styles/pages.css';
 import './styles/reports.css';
 
+window.chrome?.webview?.addEventListener('message', (event: Event) => {
+  const message = (event as MessageEvent<{ type?: string; action?: string }>).data;
+  if (message?.type === 'shortcut' && message.action) {
+    window.dispatchEvent(new CustomEvent('zm:shortcut', { detail: message.action }));
+  }
+});
+
 const resume = window.previewResume;
 delete window.previewResume;
 if (resume) mock.restore(resume.snapshot);

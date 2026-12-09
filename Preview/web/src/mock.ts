@@ -352,10 +352,9 @@ class MockAdapter implements WorkspaceAdapter {
       case 'saveTelegram': this.set({ telegram: request.payload }); this.notify('Настройки Telegram сохранены'); break;
       case 'saveNetwork': this.set({ network: request.payload }); this.notify('Настройки сети сохранены'); break;
       case 'saveGeneral':
-        this.set({ general: request.payload });
+        this.set({ general: { ...this.state.general, ...request.payload } });
         this.refreshAvailable();
         persistReleasePreferences(this.state);
-        this.notify('Настройки приложения сохранены');
         break;
       case 'saveList':
         this.set({ lists: { ...this.state.lists, [request.payload.id]: request.payload.value } });

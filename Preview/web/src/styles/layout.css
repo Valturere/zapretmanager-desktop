@@ -1,11 +1,6 @@
 .app-shell { display: grid; grid-template-columns: 188px minmax(0, 1fr); height: 100%; }
 .sidebar { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--sidebar); border-right: 1px solid var(--line); }
-.branding { display: flex; align-items: center; gap: 9px; padding: 18px 14px 21px; }
-.brand-mark {
-  display: grid; place-items: center; flex: 0 0 33px; height: 33px; border-radius: 8px; background: var(--primary); color: var(--primary-text);
-}
-.brand-copy { font-size: 14px; font-weight: 600; letter-spacing: -.014em; line-height: 1.35; }
-.sidebar nav { min-height: 0; flex: 1; padding-inline: 9px; }
+.sidebar nav { min-height: 0; flex: 1; padding: 12px 9px 0; }
 .nav-group + .nav-group { margin-top: 20px; }
 .nav-label { padding: 0 8px 6px; color: var(--muted); font-size: 11px; font-weight: 550; }
 .nav-item {
@@ -19,7 +14,8 @@
 .nav-item[aria-current="page"]::before {
   content: ""; position: absolute; left: 0; inset-block: 8px; width: 2px; border-radius: 2px; background: var(--secondary);
 }
-.nav-alert { width: 6px; height: 6px; margin-left: auto; border-radius: 50%; background: var(--error); }
+.nav-alert { width: 6px; height: 6px; margin-left: auto; flex-shrink: 0; border-radius: 50%; background: var(--error); }
+.nav-alert.nav-update-dot { width: 7px; height: 7px; background: var(--update-dot); }
 .sidebar-footer { padding: 12px 12px 4px; border-top: 1px solid var(--line); }
 .preview-label { color: var(--muted); display: flex; align-items: center; gap: 7px; margin-bottom: 6px; padding-inline: 2px; font-size: 11px; }
 .scenario-select { min-height: 32px; background: var(--surface); font-size: 12px; }
@@ -51,9 +47,8 @@
 }
 @media (max-width: 740px) {
   .app-shell { grid-template-columns: 56px minmax(0, 1fr); }
-  .branding { padding: 12px 10px; }
-  .brand-copy, .nav-label, .preview-label > span, .sidebar-meta > span { display: none; }
-  .sidebar nav { padding-inline: 7px; }
+  .nav-label, .preview-label > span, .sidebar-meta > span { display: none; }
+  .sidebar nav { padding: 8px 7px 0; }
   .nav-item { justify-content: center; padding: 0; min-height: 36px; }
   .nav-item .nav-alert { position: absolute; right: 4px; top: 5px; }
   .nav-group + .nav-group { margin-top: 13px; }
@@ -74,7 +69,7 @@
   h1 { font-size: 25px; }
 }
 @media (max-height: 560px) {
-  .branding { padding-block: 10px 12px; }
+  .sidebar nav { padding-top: 8px; }
   .nav-group + .nav-group { margin-top: 8px; }
   .nav-item { min-height: 30px; }
   .sidebar-footer { padding-top: 6px; }

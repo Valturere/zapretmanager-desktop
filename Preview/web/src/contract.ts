@@ -1,5 +1,5 @@
 import type {
-  CatalogMode, ComponentId, GeneralSettings, LinkId, ListId, Mode, NetworkSettings, Page, Scenario,
+  CatalogMode, ComponentId, GeneralSettingsPatch, LinkId, ListId, Mode, NetworkSettings, Page, Scenario,
   Snapshot, TelegramSettings, ZapretRelease,
 } from './model';
 
@@ -41,8 +41,32 @@ export interface CloudflareTestResponse {
 }
 
 export interface LicensesResponse {
+  mit: string;
   notices: string;
-  gpl3: string;
+}
+
+export interface OpenedListDocument {
+  supported: boolean;
+  tooLarge: boolean;
+  revision: string;
+  byteLength: number;
+  encoding: string;
+  lineEnding?: string;
+  content: string;
+  maxBytes?: number;
+  message?: string;
+}
+
+export interface ListStatusResponse {
+  externalChanged: boolean;
+  byteLength: number;
+  tooLarge?: boolean;
+}
+
+export interface SaveListResponse extends RestartRequiredResponse {
+  revision?: string;
+  byteLength?: number;
+  normalizedValue?: string | null;
 }
 
 export interface ReleaseQuery {
@@ -79,8 +103,8 @@ export interface Operations {
   openTelegramLink: Record<string, never>;
   openFolder: { id: ComponentId };
   saveNetwork: NetworkSettings;
-  saveGeneral: GeneralSettings;
-  saveList: { id: ListId; value: string; original?: string };
+  saveGeneral: GeneralSettingsPatch;
+  saveList: { id: ListId; value: string; original?: string; revision?: string };
   maintenance: { tool: MaintenanceTool };
 }
 
@@ -96,7 +120,10 @@ export interface WorkspaceAdapter {
   loadScenario?(scenario: Scenario): void;
   loadZapretReleases(query: ReleaseQuery, signal: AbortSignal): Promise<ReleasePage>;
   readList?(id: ListId): Promise<string>;
-  writeList?(id: ListId, value: string, original: string): Promise<RestartRequiredResponse | void>;
+  openList?(id: ListId): Promise<OpenedListDocument>;
+  checkListStatus?(id: ListId, revision: string): Promise<ListStatusResponse>;
+  openListInNotepad?(id: ListId): Promise<void>;
+  writeList?(id: ListId, value: string, original: string, revision?: string): Promise<SaveListResponse | void>;
   readTelegramLog?(): Promise<string>;
   readLicenses?(): Promise<LicensesResponse>;
 }
@@ -112,8 +139,16 @@ type HostMessage =
   | { type: 'connect' }
   | { type: 'releaseResponse'; request: number; resume?: PreviewResume; page?: Page }
   | { type: 'openLink'; id: LinkId }
-  | { type: 'request'; id: string; request: BackendRequest | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
+  | { type: 'request'; id: string; request: BackendRequest
+      | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
       | { operation: 'readList'; payload: { id: ListId } }
+      | { operation: 'openList'; payload: { id: ListId } }
+      | { operation: 'readListChunk'; payload: { id: ListId; revision: string; offset: number } }
+      | { operation: 'checkListStatus'; payload: { id: ListId; revision: string } }
+      | { operation: 'openListInNotepad'; payload: { id: ListId } }
+      | { operation: 'beginSaveList'; payload: { id: ListId; revision: string; totalChars: number } }
+      | { operation: 'appendSaveListChunk'; payload: { token: string; chunk: string } }
+      | { operation: 'commitSaveList'; payload: { token: string } }
       | { operation: 'readTelegramLog'; payload: Record<string, never> }
       | { operation: 'readLicenses'; payload: Record<string, never> } }
   | { type: 'cancelRequest'; id: string };

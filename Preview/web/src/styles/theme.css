@@ -19,6 +19,10 @@
   --focus: #a7b5dc;
   --ok: #8bc6a0;
   --warn: #ddba7d;
+  --update-dot: #e29d4b;
+  --match-bg: rgba(229, 181, 83, 0.28);
+  --match-active-bg: rgba(236, 128, 42, 0.56);
+  --match-active-ring: rgba(247, 158, 72, 0.85);
   --error: #ef9b98;
   --danger: #823d42;
   --danger-hover: #9d464d;
@@ -53,6 +57,10 @@
   --focus: #4063a0;
   --ok: #2b6943;
   --warn: #7a541a;
+  --update-dot: #d97706;
+  --match-bg: rgba(217, 152, 24, 0.28);
+  --match-active-bg: rgba(224, 108, 24, 0.46);
+  --match-active-ring: rgba(202, 86, 12, 0.8);
   --error: #a33238;
   --danger: #973740;
   --danger-hover: #772832;

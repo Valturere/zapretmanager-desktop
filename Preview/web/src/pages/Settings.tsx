@@ -1,14 +1,14 @@
 import { ArrowUpRight, CircleHelp, FileText, Github, Zap } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LicensesResponse } from '../contract';
 import { sendToHost } from '../contract';
-import type { GeneralSettings, LinkId, Theme } from '../model';
-import { Button, PageHeader, Section, Setting, Switch } from '../ui/primitives';
+import type { GeneralSettings, GeneralSettingsPatch, LinkId, Theme } from '../model';
+import { MarkdownView } from '../ui/MarkdownView';
+import { Button, Callout, PageHeader, Section, Setting, Switch } from '../ui/primitives';
 import { ScrollArea } from '../ui/ScrollArea';
 import { Select } from '../ui/Select';
-import { useDraft, useWorkspace } from '../workspace';
+import { useWorkspace } from '../workspace';
 import type { Workspace } from '../workspace';
-import { FormActions } from './form-parts';
 
 const thirdPartyProjects: { id: LinkId; name: string; role: string }[] = [
   { id: 'flowsealZapret', name: 'Flowseal/zapret-discord-youtube', role: 'Управляемая сборка Zapret' },
@@ -20,28 +20,53 @@ const thirdPartyProjects: { id: LinkId; name: string; role: string }[] = [
 ];
 
 const previewLicensesFallback: LicensesResponse = {
-  notices: [
-    'ZapretManager — независимый проект и не является официальной частью Flowseal или Zapret.',
+  mit: [
+    'MIT License',
     '',
-    'Включённые компоненты:',
-    '- FrameFlow UI Controls (Select, ScrollArea) — GNU GPL v3.0',
-    '- React / React DOM — MIT License',
-    '- Lucide React — ISC / MIT License',
-    '- Microsoft Edge WebView2 SDK — Microsoft BSD-3-Clause License',
-    '- .NET 10 Runtime — MIT License',
+    'Copyright (c) 2026 Valturere',
     '',
-    'Внешние проекты (скачиваются отдельно из официальных репозиториев):',
-    '- Flowseal/zapret-discord-youtube — MIT License',
-    '- Flowseal/tg-ws-proxy — MIT License',
-    '- bol-van/zapret и bol-van/zapret2 — MIT License',
-    '- basil00/WinDivert — GNU LGPL v3.0 / GPL v2.0',
-    '- hyperion-cs/dpi-checkers — Apache License 2.0',
+    'Permission is hereby granted, free of charge, to any person obtaining a copy',
+    'of this software and associated documentation files (the "Software"), to deal',
+    'in the Software without restriction, including without limitation the rights',
+    'to use, copy, modify, merge, publish, distribute, sublicense, and/or sell',
+    'copies of the Software, and to permit persons to whom the Software is',
+    'furnished to do so, subject to the following conditions:',
+    '',
+    'The above copyright notice and this permission notice shall be included in all',
+    'copies or substantial portions of the Software.',
+    '',
+    'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+    'IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,',
+    'FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE',
+    'AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER',
+    'LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,',
+    'OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE',
+    'SOFTWARE.',
   ].join('\n'),
-  gpl3: 'GNU General Public License v3.0 — полный текст встроен в production-сборку ZapretManager.exe.',
+  notices: [
+    '# Сторонние компоненты и авторские уведомления',
+    '',
+    '**ZapretManager — независимый проект и не является официальной частью Flowseal или Zapret.**',
+    '',
+    '## Библиотеки в составе ZapretManager',
+    '',
+    '- **React и React DOM** — MIT License',
+    '- **Lucide React** — ISC / MIT License',
+    '- **Microsoft Edge WebView2 SDK** — Microsoft BSD-3-Clause License',
+    '- **.NET 10 Runtime** — MIT License',
+    '',
+    '## Внешние проекты (загружаются отдельно)',
+    '',
+    '- [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) — MIT License',
+    '- [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) — MIT License',
+    '- [bol-van/zapret](https://github.com/bol-van/zapret) и [bol-van/zapret2](https://github.com/bol-van/zapret2) — MIT License',
+    '- [basil00/WinDivert](https://github.com/basil00/WinDivert) — GNU LGPL v3.0 / GPL v2.0',
+    '- [hyperion-cs/dpi-checkers](https://github.com/hyperion-cs/dpi-checkers) — Apache License 2.0',
+  ].join('\n'),
 };
 
 function LicensesDialogBody({ workspace, close }: { workspace: Workspace; close: () => void }) {
-  const [tab, setTab] = useState<'notices' | 'gpl3'>('notices');
+  const [tab, setTab] = useState<'mit' | 'notices'>('mit');
   const [data, setData] = useState<LicensesResponse | null>(workspace.preview ? previewLicensesFallback : null);
   const [error, setError] = useState<string | null>(null);
 
@@ -54,17 +79,28 @@ function LicensesDialogBody({ workspace, close }: { workspace: Workspace; close:
     return () => { active = false; };
   }, [workspace]);
 
-  const text = tab === 'notices' ? data?.notices : data?.gpl3;
-
   return <>
     <div className="dialog-content licenses-viewer">
-      <div className="actions licenses-tabs">
-        <Button kind={tab === 'notices' ? 'primary' : 'secondary'} onClick={() => setTab('notices')}>Уведомления и лицензии</Button>
-        <Button kind={tab === 'gpl3' ? 'primary' : 'secondary'} onClick={() => setTab('gpl3')}>GNU GPL v3.0 (FrameFlow UI)</Button>
+      <div className="actions licenses-tabs" role="tablist" aria-label="Разделы лицензий">
+        <Button role="tab" aria-selected={tab === 'mit'} kind={tab === 'mit' ? 'primary' : 'secondary'}
+          onClick={() => setTab('mit')}>Лицензия MIT</Button>
+        <Button role="tab" aria-selected={tab === 'notices'} kind={tab === 'notices' ? 'primary' : 'secondary'}
+          onClick={() => setTab('notices')}>Сторонние компоненты</Button>
       </div>
       {error ? <p className="muted">{error}</p>
-        : !data ? <p className="muted">Загрузка встроенных уведомлений…</p>
-          : <ScrollArea label="Текст лицензий" className="report-scroll"><pre className="report-text">{text}</pre></ScrollArea>}
+        : !data ? <p className="muted">Загрузка встроенных лицензий…</p>
+          : <ScrollArea label={tab === 'mit' ? 'Лицензия MIT' : 'Сторонние компоненты'} className="report-scroll licenses-scroll">
+            {tab === 'mit' ? <div className="md-doc mit-license-view">
+              <div className="mit-header">
+                <h3 className="md-h1">ZapretManager</h3>
+                <p className="mit-copyright">Copyright (c) 2026 Valturere</p>
+                <p className="md-p">
+                  Разрешительная лицензия MIT позволяет свободно использовать, копировать, изменять и распространять программу при условии сохранения уведомления об авторских правах и текста лицензии. Программа предоставляется «как есть», без каких-либо гарантий.
+                </p>
+              </div>
+              <pre className="md-code"><code>{data.mit}</code></pre>
+            </div> : <MarkdownView content={data.notices} />}
+          </ScrollArea>}
     </div>
     <footer className="dialog-actions">
       <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
@@ -90,10 +126,10 @@ export function about(workspace: Workspace) {
     body: close => <>
       <div className="dialog-content about-dialog">
         <div className="about-content">
-          <div className="service-icon"><Zap size={22} aria-hidden /></div>
+          <div className="app-brand-icon" aria-hidden><Zap size={21} strokeWidth={2} /></div>
           <div>
             <strong>ZapretManager {version}</strong>
-            <p className="muted">React · TypeScript · WebView2 · .NET 10</p>
+            <p className="muted">React · TypeScript · WebView2 · .NET 10 · MIT License</p>
           </div>
         </div>
         <p className="about-disclaimer">
@@ -131,48 +167,131 @@ const behavior = [
 export function Settings() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
-  const { draft, dirty, set, reset, save } = useDraft(state.general, payload => dispatch({ operation: 'saveGeneral', payload }));
-  function changeTheme(value: string) {
-    const theme = value as Theme;
-    set('theme', theme);
-    dispatch({ operation: 'saveGeneral', payload: { ...state.general, theme } });
+  const [optimistic, setOptimistic] = useState<GeneralSettingsPatch>({});
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [failedPatch, setFailedPatch] = useState<GeneralSettingsPatch | null>(null);
+  const queuedPatchRef = useRef<GeneralSettingsPatch>({});
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activePromiseRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const view: GeneralSettings = { ...state.general, ...optimistic };
+
+  const drainQueue = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    try {
+      while (Object.keys(queuedPatchRef.current).length > 0) {
+        const patch = queuedPatchRef.current;
+        queuedPatchRef.current = {};
+        try {
+          if (ctx.preview || !ctx.invoke) {
+            dispatch({ operation: 'saveGeneral', payload: patch });
+          } else {
+            await ctx.invoke({ operation: 'saveGeneral', payload: patch });
+          }
+          if (mountedRef.current) {
+            setSaveError(null);
+            setFailedPatch(null);
+            setOptimistic(current => {
+              const next = { ...current };
+              for (const key of Object.keys(patch) as (keyof GeneralSettings)[]) {
+                if (next[key] === patch[key]) delete next[key];
+              }
+              return next;
+            });
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Не удалось сохранить настройки.';
+          if (mountedRef.current) {
+            setSaveError(message);
+            setFailedPatch(patch);
+            setOptimistic(current => {
+              const next = { ...current };
+              for (const key of Object.keys(patch) as (keyof GeneralSettings)[]) {
+                if (next[key] === patch[key]) delete next[key];
+              }
+              return next;
+            });
+          }
+        }
+      }
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, [ctx, dispatch]);
+
+  useEffect(() => {
+    ctx.registerDirty(false);
+    ctx.registerFlush(async () => { await activePromiseRef.current; });
+    return () => { ctx.registerFlush(null); };
+  }, [ctx]);
+
+  function updateField<K extends keyof GeneralSettings>(field: K, value: GeneralSettings[K]) {
+    setSaveError(null);
+    setFailedPatch(null);
+    setOptimistic(current => ({ ...current, [field]: value }));
+    queuedPatchRef.current = { ...queuedPatchRef.current, [field]: value };
+    activePromiseRef.current = drainQueue();
   }
+
+  function retryFailed() {
+    if (!failedPatch) return;
+    const retryPatch = failedPatch;
+    setFailedPatch(null);
+    setSaveError(null);
+    setOptimistic(current => ({ ...current, ...retryPatch }));
+    queuedPatchRef.current = { ...queuedPatchRef.current, ...retryPatch };
+    activePromiseRef.current = drainQueue();
+  }
+
   return <div className="page settings-page">
     <PageHeader title="Настройки" description="Оформление, поведение окна и параметры обновлений.">
       <Button icon={CircleHelp} onClick={() => about(ctx)}>О программе</Button>
     </PageHeader>
+    {saveError && <Callout tone="error">
+      <strong>Не удалось сохранить настройки</strong>
+      <p>{saveError}</p>
+      {failedPatch && <Button kind="quiet" onClick={retryFailed}>Повторить</Button>}
+    </Callout>}
     <Section title="Оформление">
-      <Setting label="Тема" hint="Применяется сразу.">
-        <Select label="Тема" value={draft.theme} options={[
+      <Setting label="Тема" hint="Сохраняется и применяется сразу.">
+        <Select label="Тема" value={view.theme} options={[
           { value: 'system', label: 'Как в системе' }, { value: 'dark', label: 'Тёмная' }, { value: 'light', label: 'Светлая' },
-        ]} onChange={changeTheme} />
+        ]} onChange={value => updateField('theme', value as Theme)} />
       </Setting>
     </Section>
-    <Section title="Запуск и окно" hint={ctx.preview ? 'Демонстрационные настройки Windows и системного трея.' : undefined}>
+    <Section title="Запуск и окно" hint={ctx.preview ? 'Демонстрационные настройки Windows и системного трея.' : 'Изменения сохраняются автоматически.'}>
       {behavior.map(({ field, label, hint }) => <Setting key={field} label={label} hint={hint}>
-        <Switch label={label} checked={draft[field]} onChange={value => set(field, value)} />
+        <Switch label={label} checked={view[field]} onChange={value => updateField(field, value)} />
       </Setting>)}
     </Section>
     <Section title="Обновления">
-      <Setting label="Автоматически проверять обновления"><Switch label="Автоматически проверять обновления" checked={draft.updates}
-        onChange={value => set('updates', value)} /></Setting>
-      <Setting label="Интервал проверки"><Select label="Интервал проверки" value={draft.interval} disabled={!draft.updates}
+      <Setting label="Автоматически проверять обновления" hint="Проверяет обновления при первом запуске после включения Windows и по интервалу.">
+        <Switch label="Автоматически проверять обновления" checked={view.updates}
+          onChange={value => updateField('updates', value)} />
+      </Setting>
+      <Setting label="Интервал проверки"><Select label="Интервал проверки" value={view.interval} disabled={!view.updates}
         options={[
           ...(ctx.preview ? [{ value: '30m', label: 'Каждые 30 минут' }] : []),
           { value: '1h', label: 'Каждый час' }, { value: '2h', label: 'Каждые 2 часа' },
           { value: '6h', label: 'Каждые 6 часов' }, { value: '12h', label: 'Каждые 12 часов' }, { value: '24h', label: 'Раз в день' },
           ...(ctx.preview ? [{ value: '7d', label: 'Раз в неделю' }] : []),
-        ]} onChange={value => set('interval', value)} /></Setting>
-      <Setting label="Канал обновлений Zapret"><Select label="Канал обновлений Zapret" value={draft.channel}
+        ]} onChange={value => updateField('interval', value)} /></Setting>
+      <Setting label="Канал обновлений Zapret"><Select label="Канал обновлений Zapret" value={view.channel}
         options={[{ value: 'stable', label: 'Стабильный' }, { value: 'preview', label: 'Предварительный' }]}
-        onChange={value => set('channel', value as GeneralSettings['channel'])} /></Setting>
+        onChange={value => updateField('channel', value as GeneralSettings['channel'])} /></Setting>
     </Section>
     <Section title="Приложение" hint={ctx.preview ? 'ZapretManager 2.0 Preview' : undefined}>
       <Setting label="Исходный код и лицензии"><div className="actions">
         <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
-        <Button icon={FileText} onClick={() => openLicenses(ctx)}>Лицензии и уведомления</Button>
+        <Button icon={FileText} onClick={() => openLicenses(ctx)}>Лицензии</Button>
       </div></Setting>
     </Section>
-    <FormActions label="Сохранить настройки приложения" dirty={dirty} save={save} reset={reset} />
   </div>;
 }

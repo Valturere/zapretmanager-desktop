@@ -92,15 +92,15 @@ function attach(ctx: Workspace, id: ComponentId, examples: string[], save: (path
   });
 }
 
-function ComponentEntry({ id, installed, available, path, status, tone, engine, children }: {
+function ComponentEntry({ id, installed, available, path, status, tone, engine, staleNote, children }: {
   id: ComponentId; installed?: string | null; available?: string | null; path?: string; status: string;
-  tone: Tone; engine?: string; children: ReactNode;
+  tone: Tone; engine?: string; staleNote?: string | null; children: ReactNode;
 }) {
   const Icon = icons[id];
   return <article className="component-entry" aria-labelledby={'component-' + id}>
     <div className="component-heading">
       <div className="service-icon"><Icon size={20} aria-hidden /></div>
-      <div className="component-name"><h2 id={'component-' + id}>{componentNames[id]}</h2><p>{subtitles[id]}</p></div>
+      <div className="component-name"><h2 id={'component-' + id}>{componentNames[id]}</h2><p>{staleNote || subtitles[id]}</p></div>
       <Status tone={tone}>{status}</Status>
       <div className="actions">{children}</div>
     </div>
@@ -115,7 +115,7 @@ function ComponentEntry({ id, installed, available, path, status, tone, engine, 
 
 function ZapretEntry({ ctx }: { ctx: Workspace }) {
   const { dispatch, state } = ctx;
-  const { installation, available, backup, updateAvailable, comparisonStatus } = state.components.zapret;
+  const { installation, available, backup, updateAvailable, comparisonStatus, checkError, isStale } = state.components.zapret;
   const busy = !!state.operation;
   const order = installation && available ? releaseOrder(available, installation.version) : null;
   const hasUpdate = updateAvailable !== undefined
@@ -123,14 +123,24 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
     : !!(available?.compatibility.supported && (order ?? 0) > 0);
   const action = !installation ? 'install' : hasUpdate ? 'update' : 'reinstall';
   const statusLabel = !installation ? 'Не установлен'
-    : comparisonStatus === 'error' ? 'Ошибка проверки'
-      : comparisonStatus === 'unknown' ? 'Версия не определена'
-        : hasUpdate ? 'Есть обновление'
-          : comparisonStatus === 'unchecked' || (comparisonStatus === undefined && order == null) ? 'Обновления не проверены'
-            : 'Актуален';
+    : comparisonStatus === 'incompatible' ? 'Нет сборки Windows'
+      : comparisonStatus === 'error' ? 'Ошибка проверки'
+        : comparisonStatus === 'unknown' ? 'Версия не определена'
+          : hasUpdate ? 'Есть обновление'
+            : comparisonStatus === 'unchecked' || (comparisonStatus === undefined && order == null) ? 'Обновления не проверены'
+              : 'Актуален';
   const statusTone: Tone = !installation ? 'muted'
-    : hasUpdate || comparisonStatus === 'error' || comparisonStatus === 'unknown' || comparisonStatus === 'unchecked' || (comparisonStatus === undefined && order == null) ? 'warn'
+    : hasUpdate || comparisonStatus === 'incompatible' || comparisonStatus === 'error' || comparisonStatus === 'unknown' || comparisonStatus === 'unchecked' || (comparisonStatus === undefined && order == null) ? 'warn'
       : 'ok';
+  const staleNote = checkError && hasUpdate
+    ? `Показаны ранее сохранённые данные (ошибка обновления: ${checkError})`
+    : checkError && comparisonStatus === 'error'
+      ? `Не удалось проверить обновления: ${checkError}`
+      : comparisonStatus === 'incompatible' && checkError
+        ? checkError
+        : isStale && available
+          ? 'Данные о релизе могут быть устаревшими — проверьте обновления'
+          : null;
   const run = (request: ZapretAction) => { void runZapretVersion(ctx, request); };
   function removeZapret() {
     if (ctx.preview) {
@@ -173,7 +183,8 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
   return <ComponentEntry id="zapret" installed={installation?.version} available={available?.version}
     path={installation?.path} engine={installation?.engine.executable}
     status={statusLabel}
-    tone={statusTone}>
+    tone={statusTone}
+    staleNote={staleNote}>
     <Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
       disabled={busy || (!available?.compatibility.supported && action !== 'reinstall')} onClick={primary}>{actions[action]}</Button>
     <Button disabled={busy} onClick={() => openReleasePicker(ctx)}>Выбрать версию</Button>
@@ -224,17 +235,25 @@ function OtherEntry({ ctx, id }: { ctx: Workspace; id: Exclude<ComponentId, 'zap
       liveManager ? 'Удалить программу' : 'Удалить', () => run('remove'), true);
   }
   const statusText = !info.installed ? 'Не установлен'
-    : info.comparisonStatus === 'error' ? 'Ошибка проверки'
-      : info.comparisonStatus === 'unknown' ? 'Версия не определена'
-        : hasUpdate ? 'Есть обновление'
-          : info.comparisonStatus === 'unchecked' ? 'Обновления не проверены'
-            : info.available ? 'Актуален' : 'Обновления не проверены';
+    : info.comparisonStatus === 'incompatible' ? 'Нет сборки Windows'
+      : info.comparisonStatus === 'error' ? 'Ошибка проверки'
+        : info.comparisonStatus === 'unknown' ? 'Версия не определена'
+          : hasUpdate ? 'Есть обновление'
+            : info.comparisonStatus === 'unchecked' ? 'Обновления не проверены'
+              : info.available ? 'Актуален' : 'Обновления не проверены';
   const statusTone: Tone = !info.installed ? 'muted'
-    : hasUpdate || info.comparisonStatus === 'error' || info.comparisonStatus === 'unknown' ? 'warn'
+    : hasUpdate || info.comparisonStatus === 'incompatible' || info.comparisonStatus === 'error' || info.comparisonStatus === 'unknown' ? 'warn'
       : info.comparisonStatus === 'unchecked' ? 'muted'
         : info.available ? 'ok' : 'muted';
+  const staleNote = info.checkError && hasUpdate
+    ? `Показаны ранее сохранённые данные (ошибка обновления: ${info.checkError})`
+    : info.checkError && (info.comparisonStatus === 'error' || info.comparisonStatus === 'incompatible')
+      ? info.checkError
+      : info.isStale && info.available
+        ? 'Данные о релизе могут быть устаревшими — проверьте обновления'
+        : null;
   return <ComponentEntry id={id} installed={info.installed} available={info.available || null} path={info.path}
-    status={statusText} tone={statusTone}>
+    status={statusText} tone={statusTone} staleNote={staleNote}>
     {preview || liveTelegram ? <><Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
       disabled={!!state.operation || (liveTelegram && action === 'reinstall' && !info.available)}
       onClick={() => confirm(ctx, `${actions[action]} ${componentNames[id]}?`,

@@ -25,8 +25,11 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private readonly ManagerUpdateService _managerUpdates = new(appDataRoot: isolated ? settingsService.SettingsDirectory : null);
     private readonly ComponentStateService _stateService = new();
     private readonly ProbeHistoryService _probeHistory = new(settingsService.SettingsDirectory);
+    private readonly UpdateStateCacheService _updateCache = new(settingsService.SettingsDirectory);
     private readonly List<DiagnosticCheck> _checks = [];
     private readonly object _diagnosticsGate = new();
+    private readonly object _settingsGate = new();
+    private readonly SemaphoreSlim _updateCheckGate = new(1, 1);
     private readonly List<Activity> _activity = [];
     private int _diagnosticsCompleted;
     private int _diagnosticsTotal;
@@ -34,12 +37,16 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private string _diagnosticsStatus = "idle";
     private AppSettings _settings = new();
     private ZapretInstallation? _installation;
-    private ZapretReleaseCatalog.Release? _available;
-    private TgWsProxyReleaseInfo? _telegramAvailable;
-    private ManagerUpdateInfo? _managerAvailable;
-    private string? _zapretCheckError;
-    private string? _telegramCheckError;
-    private string? _managerCheckError;
+    private UpdateStateCacheData _updateState = new();
+    private long _zapretChannelEpoch;
+    private string? _cachedBackupRoot;
+    private ZapretInstallation? _cachedBackupInstallation;
+    private string? _cachedTgExePath;
+    private long _cachedTgExeTicks;
+    private string? _cachedTgVersion;
+    private string? _cachedTgConfigPath;
+    private long _cachedTgConfigTicks;
+    private TgWsProxyConfig? _cachedTgConfig;
     private DiagnosticsReport? _lastDiagnosticsReport;
     private ServiceStatusInfo _service = new();
     private string? _selected;
@@ -54,6 +61,12 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private string? _flowsealRecoveryError;
     private string? _flowsealRecoveryDetails;
 
+    internal Func<WindowsBootSession>? BootSessionProvider { get; set; }
+    internal Func<DateTimeOffset>? UtcNowProvider { get; set; }
+    internal Func<bool, CancellationToken, Task<ZapretReleaseCatalog.Release>>? ZapretCandidateFetcher { get; set; }
+    internal Func<string?, CancellationToken, Task<TgWsProxyReleaseInfo>>? TelegramReleaseFetcher { get; set; }
+    internal Func<string, CancellationToken, Task<ManagerUpdateInfo>>? ManagerUpdateFetcher { get; set; }
+
     public bool CloseToTray => _settings.CloseToTrayEnabled;
     public bool MinimizeToTray => _settings.MinimizeToTrayEnabled;
     public bool DiagnosticsRunning { get; private set; }
@@ -67,9 +80,32 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     public event Action<string>? UpdateAvailable;
     public event Action? ShutdownRequested;
 
-    public bool ShouldCheckAutomatically => !isolated && _settings.AutoCheckUpdatesEnabled &&
-        DateTime.UtcNow - (_settings.LastAutomaticUpdateCheckUtc ?? DateTime.MinValue) >= TimeSpan.FromHours(
-            _settings.UpdateCheckIntervalValue switch { "1h" => 1, "6h" => 6, "12h" => 12, "24h" => 24, _ => 2 });
+    private static string NormalizeChannel(string? channel) =>
+        string.Equals(channel, "preview", StringComparison.OrdinalIgnoreCase) ? "preview" : "stable";
+
+    private string CurrentChannel => NormalizeChannel(_settings.ZapretUpdateChannel);
+
+    private ComponentUpdateCacheEntry? CurrentZapretCache =>
+        CurrentChannel == "preview" ? _updateState.ZapretPreview : _updateState.ZapretStable;
+
+    private ZapretReleaseCatalog.Release? CurrentZapretAvailable =>
+        CurrentZapretCache?.ZapretRelease?.ToCatalogRelease();
+
+    private WindowsBootSession GetBootSession() =>
+        BootSessionProvider?.Invoke() ?? UpdateStateCacheService.GetCurrentBootSession();
+
+    private DateTimeOffset GetUtcNow() =>
+        UtcNowProvider?.Invoke() ?? DateTimeOffset.UtcNow;
+
+    public bool ShouldCheckAutomatically => !isolated &&
+        UpdateStateCacheService.ShouldRunAutomaticCheck(
+            _updateState,
+            _settings.AutoCheckUpdatesEnabled,
+            _settings.UpdateCheckIntervalValue,
+            GetBootSession(),
+            GetUtcNow());
+
+    internal UpdateStateCacheData GetUpdateStateCacheSnapshot() => _updateState;
 
     public void Initialize(string? activeUpdateTransactionId = null)
     {
@@ -92,6 +128,8 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         _settings.HiddenConfigPaths ??= [];
         _settings.CustomTargetGroups ??= [];
         _settings.SelectedTargetGroupKeys ??= [];
+        _settings.ZapretUpdateChannel = NormalizeChannel(_settings.ZapretUpdateChannel);
+        _updateState = _updateCache.Load();
 
         if (DnsService.IsRemovedLegacyProfileKey(_settings.PreferredDnsProfileKey))
         {
@@ -195,15 +233,16 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         var installation = _installation;
         var serviceOwned = OwnsService(installation, _service);
         var running = _running > 0;
-        var backupPath = !isolated && installation is not null ? _updates.TryGetStoredPreviousVersionPath(installation.RootPath) : null;
-        var backup = backupPath is null ? null : _discovery.TryLoad(backupPath);
+        var backup = GetCachedBackupInstallation(installation);
         var telegram = new TgWsProxyConfig();
         var telegramService = CreateTgWsProxyService();
         var executable = isolated ? null : telegramService.ResolveExecutablePath(_settings.LastTgWsProxyExecutablePath);
+        string? telegramInstalledVersion = null;
         if (executable is not null)
         {
             telegramService.SelectedExecutablePath = executable;
-            telegram = telegramService.ReadConfig(migrate: false);
+            telegram = GetCachedTelegramConfig(telegramService, executable);
+            telegramInstalledVersion = GetCachedTelegramVersion(telegramService, executable);
         }
 
         var theme = ApplicationThemeService.NormalizeThemeMode(_settings.ApplicationThemeMode);
@@ -228,27 +267,37 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             diagBusy = DiagnosticsRunning;
         }
 
-        var telegramInstalledVersion = executable is null ? null : telegramService.GetInstalledVersion(executable) ?? "неизвестно";
         var managerInstalledVersion = GetManagerDisplayVersion();
+        var nowUtc = GetUtcNow();
+        var zapretEntry = CurrentZapretCache;
+        var zapretAvailable = CurrentZapretAvailable;
+        var telegramEntry = _updateState.Telegram;
+        var managerEntry = _updateState.Manager;
 
         var zapretComparison = EvaluateComponentComparison(
             isInstalled: installation is not null,
             installedVersion: installation?.Version,
-            availableVersion: _available?.Version,
-            candidateCompatible: _available?.Archive is not null && _available.Generation is not null,
-            checkError: _zapretCheckError);
+            availableVersion: zapretEntry?.AvailableVersion,
+            candidateCompatible: zapretEntry?.CandidateCompatible == true,
+            checkError: zapretEntry?.LastError,
+            incompatibilityReason: zapretEntry?.IncompatibilityReason,
+            isStale: zapretEntry?.IsStale(nowUtc, UpdateStateCacheService.StaleThreshold) == true);
         var telegramComparison = EvaluateComponentComparison(
             isInstalled: executable is not null,
             installedVersion: telegramInstalledVersion,
-            availableVersion: _telegramAvailable?.LatestVersion,
-            candidateCompatible: !string.IsNullOrWhiteSpace(_telegramAvailable?.LatestVersion),
-            checkError: _telegramCheckError);
+            availableVersion: telegramEntry?.AvailableVersion,
+            candidateCompatible: telegramEntry?.CandidateCompatible == true,
+            checkError: telegramEntry?.LastError,
+            incompatibilityReason: telegramEntry?.IncompatibilityReason,
+            isStale: telegramEntry?.IsStale(nowUtc, UpdateStateCacheService.StaleThreshold) == true);
         var managerComparison = EvaluateComponentComparison(
             isInstalled: true,
             installedVersion: managerInstalledVersion,
-            availableVersion: _managerAvailable?.LatestVersion,
-            candidateCompatible: !string.IsNullOrWhiteSpace(_managerAvailable?.LatestVersion),
-            checkError: _managerCheckError);
+            availableVersion: managerEntry?.AvailableVersion,
+            candidateCompatible: managerEntry?.CandidateCompatible == true,
+            checkError: managerEntry?.LastError,
+            incompatibilityReason: managerEntry?.IncompatibilityReason,
+            isStale: managerEntry?.IsStale(nowUtc, UpdateStateCacheService.StaleThreshold) == true);
 
         return new
         {
@@ -265,28 +314,37 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 {
                     installation = Installation(installation),
                     backup = Installation(backup),
-                    available = _available is null ? null : Release(_available),
+                    available = zapretAvailable is null ? null : Release(zapretAvailable),
                     path = installation?.RootPath ?? string.Empty,
                     updateAvailable = zapretComparison.UpdateAvailable,
                     comparisonStatus = zapretComparison.Status,
-                    checkError = zapretComparison.Error
+                    checkError = zapretComparison.Error,
+                    isStale = zapretComparison.IsStale,
+                    lastCheckedAt = zapretEntry?.LastSuccessUtc?.ToString("O"),
+                    lastAttemptAt = zapretEntry?.LastAttemptUtc?.ToString("O")
                 },
                 telegram = new Component(
                     telegramInstalledVersion,
-                    _telegramAvailable?.LatestVersion ?? "",
+                    telegramEntry?.AvailableVersion ?? "",
                     executable is not null && File.Exists(executable + ".old") ? "резервная копия" : null,
                     executable ?? "",
                     telegramComparison.UpdateAvailable,
                     telegramComparison.Status,
-                    telegramComparison.Error),
+                    telegramComparison.Error,
+                    telegramComparison.IsStale,
+                    telegramEntry?.LastSuccessUtc?.ToString("O"),
+                    telegramEntry?.LastAttemptUtc?.ToString("O")),
                 manager = new Component(
                     managerInstalledVersion,
-                    _managerAvailable?.LatestVersion ?? "",
+                    managerEntry?.AvailableVersion ?? "",
                     null,
                     managerDir,
                     managerComparison.UpdateAvailable,
                     managerComparison.Status,
-                    managerComparison.Error)
+                    managerComparison.Error,
+                    managerComparison.IsStale,
+                    managerEntry?.LastSuccessUtc?.ToString("O"),
+                    managerEntry?.LastAttemptUtc?.ToString("O"))
             },
             suppressedZapretReleases = NotificationWatermarks(),
             targetGroups = BuildTargetGroupsSnapshot(),
@@ -374,7 +432,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 result = await ChangeInstallationAsync(Read<ChangeVersion>(payload), token);
                 break;
             case "saveGeneral":
-                SaveGeneral(Read<GeneralSettings>(payload));
+                result = SaveGeneral(Read<GeneralSettingsPatch>(payload));
                 break;
             case "saveNetwork":
                 result = await SaveNetworkAsync(Read<NetworkSettings>(payload), token);
@@ -383,6 +441,23 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 return ReadEditableList(Read<ListRequest>(payload).Id);
             case "saveList":
                 result = SaveEditableList(Read<ListChange>(payload));
+                break;
+            case "openList":
+                return OpenEditableList(Read<ListRequest>(payload).Id);
+            case "readListChunk":
+                return ReadEditableListChunk(Read<ListChunkReadRequest>(payload));
+            case "checkListStatus":
+                return CheckEditableListStatus(Read<ListStatusRequest>(payload));
+            case "openListInNotepad":
+                OpenListInNotepad(Read<ListRequest>(payload).Id);
+                return new { opened = true };
+            case "beginSaveList":
+                return BeginChunkedSaveList(Read<ListSaveBeginRequest>(payload));
+            case "appendSaveListChunk":
+                AppendChunkedSaveList(Read<ListSaveAppendRequest>(payload));
+                return new { ok = true };
+            case "commitSaveList":
+                result = CommitChunkedSaveList(Read<ListSaveCommitRequest>(payload));
                 break;
             case "maintenance":
                 result = await MaintainAsync(Read<MaintenanceRequest>(payload).Tool, token);
@@ -398,7 +473,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 SaveTargetGroups(Read<TargetGroupsSaveRequest>(payload));
                 break;
             case "saveTelegram":
-                SaveTelegram(Read<TelegramSettings>(payload));
+                result = SaveTelegram(Read<TelegramSettings>(payload));
                 break;
             case "toggleTelegram":
                 await ToggleTelegramAsync(Read<TelegramAction>(payload), token);
@@ -440,13 +515,12 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     {
         if (query.Query is null || query.Query.Length > 80) throw new ArgumentException("Слишком длинный поисковый запрос.");
         var page = await _catalog.LoadAsync(query.Query.Trim(), query.IncludePrerelease, query.Cursor, token);
-        if (_settings.ZapretUpdateChannel != "preview")
-        {
-            _available = page.LatestStable;
-            Changed?.Invoke();
-        }
+        // ReleasePicker catalog browsing must NEVER mutate the global component update state.
         return new { releases = page.Releases.Select(Release).ToArray(), page.LatestStableTag, page.NextCursor };
     }
+
+    internal Task CheckUpdatesInternalAsync(string? id, bool automatic, CancellationToken token) =>
+        CheckUpdatesAsync(new UpdateCheck(id, automatic), token);
 
     private async Task CheckUpdatesAsync(UpdateCheck query, CancellationToken token)
     {
@@ -457,136 +531,276 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             throw new ArgumentException("Неизвестный компонент для проверки обновлений.");
         }
 
-        var errors = new List<string>();
-        var foundUpdates = new List<string>();
-
-        if (checkAll || query.Id == "zapret")
+        await _updateCheckGate.WaitAsync(token);
+        try
         {
-            try
-            {
-                var preview = _settings.ZapretUpdateChannel == "preview";
-                _available = await _catalog.GetChannelCandidateAsync(preview, token);
-                _zapretCheckError = null;
-                Log($"Доступный релиз Zapret: {_available.Version}.");
+            var errors = new List<string>();
+            var foundUpdates = new List<string>();
+            var hadAnySuccess = false;
+            var nowUtc = GetUtcNow();
 
-                // Clear watermark automatically when a newer release than the suppressed watermark appears.
-                var watermark = Watermark(preview);
-                if (!string.IsNullOrWhiteSpace(watermark) &&
-                    ReleaseVersion.IsNewer(_available.Version, watermark))
-                {
-                    if (preview) _settings.ZapretPreviewNotificationWatermark = null;
-                    else _settings.ZapretStableNotificationWatermark = null;
-                    settingsService.SaveMigrated(_settings);
-                    watermark = null;
-                }
-
-                if (_installation is not null && _available.Archive is not null &&
-                    ReleaseVersion.IsNewer(_available.Version, _installation.Version))
-                {
-                    var suppressedForAuto = automatic && watermark is not null &&
-                        !ReleaseVersion.IsNewer(_available.Version, watermark);
-                    if (!suppressedForAuto)
-                    {
-                        foundUpdates.Add($"Zapret {_available.Version}");
-                        if (automatic && _available.Version != _lastNotifiedZapretVersion)
-                        {
-                            _lastNotifiedZapretVersion = _available.Version;
-                            UpdateAvailable?.Invoke($"Доступен Zapret {_available.Version}.");
-                        }
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            if (checkAll || query.Id == "zapret")
             {
-                var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
-                _zapretCheckError = shortErr;
-                errors.Add($"Zapret ({shortErr})");
-                if (!checkAll) throw;
-            }
-        }
-
-        if (checkAll || query.Id == "telegram")
-        {
-            var proxy = CreateTgWsProxyService();
-            var executable = isolated ? null : proxy.ResolveExecutablePath(_settings.LastTgWsProxyExecutablePath);
-            var shouldCheckTg = !checkAll || (executable is not null && (!automatic || _settings.TgWsProxyAutoCheckUpdatesEnabled));
-            if (shouldCheckTg)
-            {
+                var capturedEpoch = Interlocked.Read(ref _zapretChannelEpoch);
+                var capturedChannel = CurrentChannel;
+                var preview = capturedChannel == "preview";
+                var existing = preview ? _updateState.ZapretPreview : _updateState.ZapretStable;
                 try
                 {
-                    var installedVersion = proxy.GetInstalledVersion(executable);
-                    _telegramAvailable = await proxy.GetReleaseInfoAsync(installedVersion, token);
-                    _telegramCheckError = null;
-                    Log($"Доступный релиз TG WS Proxy: {_telegramAvailable.LatestVersion}.");
-                    if (executable is not null && _telegramAvailable.IsUpdateAvailable)
+                    var fetched = ZapretCandidateFetcher is not null
+                        ? await ZapretCandidateFetcher(preview, token)
+                        : await _catalog.GetChannelCandidateAsync(preview, token);
+
+                    // Ignore stale response if user switched channels while request was in flight!
+                    if (capturedEpoch == Interlocked.Read(ref _zapretChannelEpoch) &&
+                        string.Equals(capturedChannel, CurrentChannel, StringComparison.Ordinal))
                     {
-                        foundUpdates.Add($"TG WS Proxy {_telegramAvailable.LatestVersion}");
-                        if (automatic && _telegramAvailable.LatestVersion != _lastNotifiedTelegramVersion)
+                        var compatible = fetched.Archive is not null && fetched.Generation is not null;
+                        var incompatReason = compatible ? null : "Для нового релиза нет подходящей сборки Windows.";
+                        var entry = new ComponentUpdateCacheEntry(
+                            AvailableVersion: fetched.Version,
+                            CandidateCompatible: compatible,
+                            IncompatibilityReason: incompatReason,
+                            Channel: capturedChannel,
+                            LastAttemptUtc: nowUtc,
+                            LastSuccessUtc: nowUtc,
+                            LastError: null,
+                            ZapretRelease: CachedZapretRelease.FromCatalogRelease(fetched),
+                            DownloadUrl: fetched.Archive?.DownloadUrl,
+                            DownloadDigest: fetched.Archive?.Digest,
+                            AssetFileName: fetched.Archive?.Name);
+
+                        _updateState = preview
+                            ? _updateState with { ZapretPreview = entry }
+                            : _updateState with { ZapretStable = entry };
+                        hadAnySuccess = true;
+                        Log($"Доступный релиз Zapret: {fetched.Version}.");
+
+                        // Clear watermark automatically when a newer release than the suppressed watermark appears.
+                        var watermark = Watermark(preview);
+                        if (!string.IsNullOrWhiteSpace(watermark) &&
+                            ReleaseVersion.IsNewer(fetched.Version, watermark))
                         {
-                            _lastNotifiedTelegramVersion = _telegramAvailable.LatestVersion;
-                            UpdateAvailable?.Invoke($"Доступен TG WS Proxy {_telegramAvailable.LatestVersion}.");
+                            UpdateSettings(s =>
+                            {
+                                if (preview) s.ZapretPreviewNotificationWatermark = null;
+                                else s.ZapretStableNotificationWatermark = null;
+                            });
+                            watermark = null;
+                        }
+
+                        if (_installation is not null && compatible &&
+                            ReleaseVersion.IsNewer(fetched.Version, _installation.Version))
+                        {
+                            var suppressedForAuto = automatic && watermark is not null &&
+                                !ReleaseVersion.IsNewer(fetched.Version, watermark);
+                            if (!suppressedForAuto)
+                            {
+                                foundUpdates.Add($"Zapret {fetched.Version}");
+                                if (automatic && fetched.Version != _lastNotifiedZapretVersion)
+                                {
+                                    _lastNotifiedZapretVersion = fetched.Version;
+                                    UpdateAvailable?.Invoke($"Доступен Zapret {fetched.Version}.");
+                                }
+                            }
                         }
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
-                    _telegramCheckError = shortErr;
-                    errors.Add($"TG WS Proxy ({shortErr})");
-                    if (!checkAll) throw;
-                }
-            }
-        }
-
-        if (checkAll || query.Id == "manager")
-        {
-            try
-            {
-                _managerAvailable = await _managerUpdates.GetUpdateInfoAsync(GetManagerDisplayVersion(), token);
-                _managerCheckError = null;
-                Log($"Доступный релиз ZapretManager: {_managerAvailable.LatestVersion}.");
-                if (_managerAvailable.IsUpdateAvailable)
-                {
-                    foundUpdates.Add($"ZapretManager {_managerAvailable.LatestVersion}");
-                    if (automatic && _managerAvailable.LatestVersion != _lastNotifiedManagerVersion)
+                    if (capturedEpoch == Interlocked.Read(ref _zapretChannelEpoch) &&
+                        string.Equals(capturedChannel, CurrentChannel, StringComparison.Ordinal))
                     {
-                        _lastNotifiedManagerVersion = _managerAvailable.LatestVersion;
-                        UpdateAvailable?.Invoke($"Доступен ZapretManager {_managerAvailable.LatestVersion}.");
+                        var failedEntry = (existing ?? new ComponentUpdateCacheEntry(Channel: capturedChannel)) with
+                        {
+                            Channel = capturedChannel,
+                            LastAttemptUtc = nowUtc,
+                            LastError = shortErr
+                        };
+                        _updateState = preview
+                            ? _updateState with { ZapretPreview = failedEntry }
+                            : _updateState with { ZapretStable = failedEntry };
+                    }
+                    errors.Add($"Zapret ({shortErr})");
+                    if (!checkAll)
+                    {
+                        _updateCache.Save(_updateState);
+                        Changed?.Invoke();
+                        throw;
                     }
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
-                _managerCheckError = shortErr;
-                errors.Add($"ZapretManager ({shortErr})");
-                if (!checkAll) throw;
-            }
-        }
 
-        if (!automatic)
+            if (checkAll || query.Id == "telegram")
+            {
+                var proxy = CreateTgWsProxyService();
+                var executable = isolated ? null : proxy.ResolveExecutablePath(_settings.LastTgWsProxyExecutablePath);
+                var shouldCheckTg = !checkAll || (executable is not null && (!automatic || _settings.TgWsProxyAutoCheckUpdatesEnabled)) || TelegramReleaseFetcher is not null;
+                if (shouldCheckTg)
+                {
+                    var existing = _updateState.Telegram;
+                    try
+                    {
+                        var installedVersion = executable is null ? null : proxy.GetInstalledVersion(executable);
+                        var fetched = TelegramReleaseFetcher is not null
+                            ? await TelegramReleaseFetcher(installedVersion, token)
+                            : await proxy.GetReleaseInfoAsync(installedVersion, token);
+
+                        var compatible = !string.IsNullOrWhiteSpace(fetched.LatestVersion) && !string.IsNullOrWhiteSpace(fetched.DownloadUrl);
+                        var incompatReason = compatible ? null : "Для релиза TG WS Proxy не найден Windows EXE.";
+                        _updateState = _updateState with
+                        {
+                            Telegram = new ComponentUpdateCacheEntry(
+                                AvailableVersion: fetched.LatestVersion,
+                                CandidateCompatible: compatible,
+                                IncompatibilityReason: incompatReason,
+                                LastAttemptUtc: nowUtc,
+                                LastSuccessUtc: nowUtc,
+                                LastError: null,
+                                DownloadUrl: fetched.DownloadUrl,
+                                DownloadDigest: fetched.DownloadDigest)
+                        };
+                        hadAnySuccess = true;
+                        Log($"Доступный релиз TG WS Proxy: {fetched.LatestVersion}.");
+                        var isNewer = executable is not null && compatible &&
+                            ReleaseVersion.IsNewer(fetched.LatestVersion, installedVersion);
+                        if (isNewer)
+                        {
+                            foundUpdates.Add($"TG WS Proxy {fetched.LatestVersion}");
+                            if (automatic && fetched.LatestVersion != _lastNotifiedTelegramVersion)
+                            {
+                                _lastNotifiedTelegramVersion = fetched.LatestVersion;
+                                UpdateAvailable?.Invoke($"Доступен TG WS Proxy {fetched.LatestVersion}.");
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
+                        _updateState = _updateState with
+                        {
+                            Telegram = (existing ?? new ComponentUpdateCacheEntry()) with
+                            {
+                                LastAttemptUtc = nowUtc,
+                                LastError = shortErr
+                            }
+                        };
+                        errors.Add($"TG WS Proxy ({shortErr})");
+                        if (!checkAll)
+                        {
+                            _updateCache.Save(_updateState);
+                            Changed?.Invoke();
+                            throw;
+                        }
+                    }
+                }
+            }
+
+            if (checkAll || query.Id == "manager")
+            {
+                var existing = _updateState.Manager;
+                try
+                {
+                    var currentManagerVer = GetManagerDisplayVersion();
+                    var fetched = ManagerUpdateFetcher is not null
+                        ? await ManagerUpdateFetcher(currentManagerVer, token)
+                        : await _managerUpdates.GetUpdateInfoAsync(currentManagerVer, token);
+
+                    var compatible = !string.IsNullOrWhiteSpace(fetched.LatestVersion) && !string.IsNullOrWhiteSpace(fetched.DownloadUrl);
+                    var incompatReason = compatible ? null : "Для релиза ZapretManager не найден файл ZapretManager.exe.";
+                    _updateState = _updateState with
+                    {
+                        Manager = new ComponentUpdateCacheEntry(
+                            AvailableVersion: fetched.LatestVersion,
+                            CandidateCompatible: compatible,
+                            IncompatibilityReason: incompatReason,
+                            LastAttemptUtc: nowUtc,
+                            LastSuccessUtc: nowUtc,
+                            LastError: null,
+                            DownloadUrl: fetched.DownloadUrl,
+                            DownloadDigest: fetched.DownloadDigest,
+                            AssetFileName: fetched.AssetFileName)
+                    };
+                    hadAnySuccess = true;
+                    Log($"Доступный релиз ZapretManager: {fetched.LatestVersion}.");
+                    if (compatible && ReleaseVersion.IsNewer(fetched.LatestVersion, currentManagerVer))
+                    {
+                        foundUpdates.Add($"ZapretManager {fetched.LatestVersion}");
+                        if (automatic && fetched.LatestVersion != _lastNotifiedManagerVersion)
+                        {
+                            _lastNotifiedManagerVersion = fetched.LatestVersion;
+                            UpdateAvailable?.Invoke($"Доступен ZapretManager {fetched.LatestVersion}.");
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
+                    _updateState = _updateState with
+                    {
+                        Manager = (existing ?? new ComponentUpdateCacheEntry()) with
+                        {
+                            LastAttemptUtc = nowUtc,
+                            LastError = shortErr
+                        }
+                    };
+                    errors.Add($"ZapretManager ({shortErr})");
+                    if (!checkAll)
+                    {
+                        _updateCache.Save(_updateState);
+                        Changed?.Invoke();
+                        throw;
+                    }
+                }
+            }
+
+            var boot = GetBootSession();
+            if (automatic && checkAll)
+            {
+                _updateState = UpdateStateCacheService.RecordAutoCheckOutcome(
+                    _updateState,
+                    boot,
+                    nowUtc,
+                    hadAnyError: errors.Count > 0,
+                    hadAnySuccess: hadAnySuccess);
+                UpdateSettings(s => s.LastAutomaticUpdateCheckUtc = nowUtc.UtcDateTime);
+            }
+            else if (!automatic && checkAll && errors.Count == 0 && hadAnySuccess)
+            {
+                _updateState = UpdateStateCacheService.RecordManualFullCheckSuccess(_updateState, boot, nowUtc);
+                UpdateSettings(s => s.LastAutomaticUpdateCheckUtc = nowUtc.UtcDateTime);
+            }
+
+            _updateCache.Save(_updateState);
+
+            if (!automatic)
+            {
+                if (errors.Count > 0 && foundUpdates.Count == 0)
+                {
+                    PushNotice($"Часть источников недоступна: {string.Join(", ", errors)}.", "warn");
+                }
+                else if (foundUpdates.Count > 0)
+                {
+                    PushNotice($"Доступны обновления: {string.Join(", ", foundUpdates)}.", "ok");
+                }
+                else
+                {
+                    PushNotice("Установленные компоненты актуальны.", "ok");
+                }
+            }
+
+            Changed?.Invoke();
+        }
+        finally
         {
-            if (errors.Count > 0 && foundUpdates.Count == 0)
-            {
-                PushNotice($"Часть источников недоступна: {string.Join(", ", errors)}.", "warn");
-            }
-            else if (foundUpdates.Count > 0)
-            {
-                PushNotice($"Доступны обновления: {string.Join(", ", foundUpdates)}.", "ok");
-            }
-            else
-            {
-                PushNotice("Установленные компоненты актуальны.", "ok");
-            }
+            _updateCheckGate.Release();
         }
     }
 
     public async Task CheckScheduledUpdatesAsync(CancellationToken token)
     {
-        _settings.LastAutomaticUpdateCheckUtc = DateTime.UtcNow;
-        settingsService.SaveMigrated(_settings);
         await CheckUpdatesAsync(new UpdateCheck(null, true), token);
-        Changed?.Invoke();
     }
 
     private string? Watermark(bool preview) =>
@@ -785,20 +999,30 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             ResetSelection();
         }
 
+        InvalidateBackupCache();
         RefreshFakes();
         _runs.Clear();
         LoadPersistedProbeHistory();
 
         var connected = RequireInstallation();
-        if ((request.Action is "manual" or "rollback") && _available?.Archive is not null &&
-            ReleaseVersion.IsNewer(_available.Version, connected.Version))
+        var currentAvail = CurrentZapretAvailable;
+        if ((request.Action is "manual" or "rollback") && currentAvail?.Archive is not null &&
+            ReleaseVersion.IsNewer(currentAvail.Version, connected.Version))
         {
-            if (_settings.ZapretUpdateChannel == "preview") _settings.ZapretPreviewNotificationWatermark = _available.Version;
-            else _settings.ZapretStableNotificationWatermark = _available.Version;
+            UpdateSettings(s =>
+            {
+                if (CurrentChannel == "preview") s.ZapretPreviewNotificationWatermark = currentAvail.Version;
+                else s.ZapretStableNotificationWatermark = currentAvail.Version;
+            });
         }
 
-        _settings.LastInstallationPath = connected.RootPath;
-        settingsService.SaveMigrated(_settings);
+        UpdateSettings(s =>
+        {
+            s.LastInstallationPath = connected.RootPath;
+            s.LastSelectedConfigPath = _settings.LastSelectedConfigPath;
+            s.LastStartedConfigPath = _settings.LastStartedConfigPath;
+            s.HiddenConfigPaths = _settings.HiddenConfigPaths;
+        });
         Log($"Подключён Zapret {connected.Version}.");
         return null;
     }
@@ -853,6 +1077,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         _selected = null;
         _activeManualProfileFileName = null;
         _runs.Clear();
+        InvalidateBackupCache();
         RefreshFakes();
 
         var msg = keepUserData
@@ -1181,32 +1406,147 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         return Directory.Exists(proxy.ConfigDirectoryPath) ? proxy.ConfigDirectoryPath : null;
     }
 
-    private void SaveGeneral(GeneralSettings update)
+    private object SaveGeneral(GeneralSettingsPatch update)
     {
-        if (update.Theme is not ("system" or "light" or "dark") || update.Interval is not ("1h" or "2h" or "6h" or "12h" or "24h") ||
-            update.Channel is not ("stable" or "preview"))
-            throw new ArgumentException("Недопустимые параметры приложения.");
-        var settings = settingsService.LoadForMigration();
-        if (!isolated && update.Startup != _settings.StartWithWindowsEnabled)
-            new StartupRegistrationService().SetEnabled(update.Startup);
-        settings.StartWithWindowsEnabled = update.Startup;
-        settings.StartWithWindowsPreferenceInitialized = true;
-        settings.ApplicationThemeMode = update.Theme;
-        settings.CloseToTrayEnabled = update.CloseToTray;
-        settings.MinimizeToTrayEnabled = update.MinimizeToTray;
-        settings.AutoCheckUpdatesEnabled = update.Updates;
-        settings.UpdateCheckIntervalValue = update.Interval;
-        settings.ZapretUpdateChannel = update.Channel;
-        settingsService.SaveMigrated(settings);
-        if (_settings.ZapretUpdateChannel != settings.ZapretUpdateChannel)
+        if (update.Theme is not null && update.Theme is not ("system" or "light" or "dark"))
+            throw new ArgumentException("Недопустимая тема оформления.");
+        if (update.Interval is not null && update.Interval is not ("1h" or "2h" or "6h" or "12h" or "24h"))
+            throw new ArgumentException("Недопустимый интервал проверки обновлений.");
+        if (update.Channel is not null && update.Channel is not ("stable" or "preview"))
+            throw new ArgumentException("Недопустимый канал обновлений.");
+
+        var channelChanged = false;
+        lock (_settingsGate)
         {
-            _available = null;
-            _lastNotifiedZapretVersion = null;
+            var settings = settingsService.LoadForMigration();
+            var previousChannel = NormalizeChannel(settings.ZapretUpdateChannel);
+
+            if (update.Startup.HasValue)
+            {
+                if (!isolated && update.Startup.Value != settings.StartWithWindowsEnabled)
+                {
+                    new StartupRegistrationService().SetEnabled(update.Startup.Value);
+                }
+                settings.StartWithWindowsEnabled = update.Startup.Value;
+                settings.StartWithWindowsPreferenceInitialized = true;
+            }
+
+            if (update.Theme is not null) settings.ApplicationThemeMode = update.Theme;
+            if (update.CloseToTray.HasValue) settings.CloseToTrayEnabled = update.CloseToTray.Value;
+            if (update.MinimizeToTray.HasValue) settings.MinimizeToTrayEnabled = update.MinimizeToTray.Value;
+            if (update.Updates.HasValue) settings.AutoCheckUpdatesEnabled = update.Updates.Value;
+            if (update.Interval is not null) settings.UpdateCheckIntervalValue = update.Interval;
+            if (update.Channel is not null) settings.ZapretUpdateChannel = NormalizeChannel(update.Channel);
+
+            settingsService.SaveMigrated(settings);
+            settings.HiddenConfigPaths ??= [];
+            settings.CustomTargetGroups ??= [];
+            settings.SelectedTargetGroupKeys ??= [];
+            _settings = settings;
+
+            var nextChannel = NormalizeChannel(settings.ZapretUpdateChannel);
+            if (!string.Equals(previousChannel, nextChannel, StringComparison.Ordinal))
+            {
+                channelChanged = true;
+                Interlocked.Increment(ref _zapretChannelEpoch);
+                _lastNotifiedZapretVersion = null;
+            }
         }
-        settings.HiddenConfigPaths ??= [];
-        settings.CustomTargetGroups ??= [];
-        _settings = settings;
+
         Log("Настройки сохранены.");
+        if (channelChanged && !isolated)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await CheckUpdatesAsync(new UpdateCheck("zapret", true), CancellationToken.None); }
+                catch { }
+            });
+        }
+        return new { channelChanged };
+    }
+
+    private void UpdateSettings(Action<AppSettings> mutator)
+    {
+        lock (_settingsGate)
+        {
+            var settings = settingsService.LoadForMigration();
+            settings.HiddenConfigPaths ??= [];
+            settings.CustomTargetGroups ??= [];
+            settings.SelectedTargetGroupKeys ??= [];
+            mutator(settings);
+            settingsService.SaveMigrated(settings);
+            _settings = settings;
+        }
+    }
+
+    private void InvalidateBackupCache()
+    {
+        _cachedBackupRoot = null;
+        _cachedBackupInstallation = null;
+    }
+
+    private ZapretInstallation? GetCachedBackupInstallation(ZapretInstallation? installation)
+    {
+        if (isolated || installation is null) return null;
+        var backupPath = _updates.TryGetStoredPreviousVersionPath(installation.RootPath);
+        if (backupPath is null)
+        {
+            _cachedBackupRoot = null;
+            _cachedBackupInstallation = null;
+            return null;
+        }
+
+        if (_cachedBackupInstallation is not null &&
+            string.Equals(_cachedBackupRoot, backupPath, StringComparison.OrdinalIgnoreCase) &&
+            Directory.Exists(backupPath))
+        {
+            return _cachedBackupInstallation;
+        }
+
+        _cachedBackupRoot = backupPath;
+        _cachedBackupInstallation = _discovery.TryLoad(backupPath);
+        return _cachedBackupInstallation;
+    }
+
+    private string GetCachedTelegramVersion(TgWsProxyService service, string executable)
+    {
+        var ticks = File.Exists(executable) ? File.GetLastWriteTimeUtc(executable).Ticks : 0;
+        if (_cachedTgVersion is not null &&
+            string.Equals(_cachedTgExePath, executable, StringComparison.OrdinalIgnoreCase) &&
+            _cachedTgExeTicks == ticks)
+        {
+            return _cachedTgVersion;
+        }
+
+        _cachedTgExePath = executable;
+        _cachedTgExeTicks = ticks;
+        _cachedTgVersion = service.GetInstalledVersion(executable) ?? "неизвестно";
+        return _cachedTgVersion;
+    }
+
+    private TgWsProxyConfig GetCachedTelegramConfig(TgWsProxyService service, string executable)
+    {
+        var configPath = service.ConfigPath;
+        var ticks = File.Exists(configPath) ? File.GetLastWriteTimeUtc(configPath).Ticks : 0;
+        if (_cachedTgConfig is not null &&
+            string.Equals(_cachedTgConfigPath, configPath, StringComparison.OrdinalIgnoreCase) &&
+            _cachedTgConfigTicks == ticks)
+        {
+            return _cachedTgConfig;
+        }
+
+        _cachedTgConfigPath = configPath;
+        _cachedTgConfigTicks = ticks;
+        _cachedTgConfig = service.ReadConfig(migrate: false);
+        return _cachedTgConfig;
+    }
+
+    private void InvalidateTelegramCache()
+    {
+        _cachedTgExePath = null;
+        _cachedTgVersion = null;
+        _cachedTgConfigPath = null;
+        _cachedTgConfig = null;
     }
 
     // --- Native System Tray Quick Actions (execute in C# with 0 WebView2 processes) ---
@@ -1476,51 +1816,62 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         string? installedVersion,
         string? availableVersion,
         bool candidateCompatible,
-        string? checkError)
+        string? checkError,
+        string? incompatibilityReason = null,
+        bool isStale = false)
     {
         if (!isInstalled)
         {
-            return new ComponentComparison(false, "not-installed", checkError);
-        }
-
-        if (!string.IsNullOrWhiteSpace(checkError))
-        {
-            return new ComponentComparison(false, "error", checkError);
+            return new ComponentComparison(false, "not-installed", checkError, isStale);
         }
 
         if (string.IsNullOrWhiteSpace(availableVersion))
         {
-            return new ComponentComparison(false, "unchecked", null);
+            return !string.IsNullOrWhiteSpace(checkError)
+                ? new ComponentComparison(false, "error", checkError, true)
+                : new ComponentComparison(false, "unchecked", null, false);
         }
 
         var installed = ReleaseVersion.Parse(installedVersion);
         var available = ReleaseVersion.Parse(availableVersion);
         if (installed is null || available is null)
         {
-            return new ComponentComparison(false, "unknown", null);
+            return new ComponentComparison(false, "unknown", checkError, isStale || !string.IsNullOrWhiteSpace(checkError));
         }
 
         var order = available.CompareTo(installed);
         if (order > 0)
         {
-            return candidateCompatible
-                ? new ComponentComparison(true, "update-available", null)
-                : new ComponentComparison(false, "up-to-date", null);
+            if (candidateCompatible)
+            {
+                return new ComponentComparison(true, "update-available", checkError, isStale || !string.IsNullOrWhiteSpace(checkError));
+            }
+
+            return new ComponentComparison(
+                false,
+                "incompatible",
+                incompatibilityReason ?? "Для нового релиза нет подходящей сборки Windows.",
+                isStale || !string.IsNullOrWhiteSpace(checkError));
+        }
+
+        if (!string.IsNullOrWhiteSpace(checkError))
+        {
+            return new ComponentComparison(false, "error", checkError, true);
         }
 
         return order == 0
-            ? new ComponentComparison(false, "up-to-date", null)
-            : new ComponentComparison(false, "ahead", null);
+            ? new ComponentComparison(false, "up-to-date", null, isStale)
+            : new ComponentComparison(false, "ahead", null, isStale);
     }
 
     internal static object ReadEmbeddedLicenses()
     {
         return new
         {
+            mit = ReadEmbeddedText("DesktopAssets.LICENSE")
+                ?? "Текст лицензии MIT (LICENSE) не найден во встроенных ресурсах.",
             notices = ReadEmbeddedText("DesktopAssets.THIRD-PARTY-NOTICES.md")
-                ?? "Файл THIRD-PARTY-NOTICES.md не найден во встроенных ресурсах.",
-            gpl3 = ReadEmbeddedText("DesktopAssets.FrameFlow-LICENSE.txt")
-                ?? "Текст GNU GPL v3.0 (FrameFlow) не найден во встроенных ресурсах."
+                ?? "Файл THIRD-PARTY-NOTICES.md не найден во встроенных ресурсах."
         };
     }
 
@@ -1532,7 +1883,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         return reader.ReadToEnd();
     }
 
-    internal sealed record ComponentComparison(bool UpdateAvailable, string Status, string? Error);
+    internal sealed record ComponentComparison(bool UpdateAvailable, string Status, string? Error, bool IsStale = false);
 
     private sealed record FolderRequest([property: JsonRequired] string Id);
     private sealed record Component(
@@ -1542,7 +1893,10 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         string Path,
         bool UpdateAvailable,
         string ComparisonStatus,
-        string? CheckError);
+        string? CheckError,
+        bool IsStale,
+        string? LastCheckedAt,
+        string? LastAttemptAt);
     private sealed record Engine(int Generation, string Executable, bool Lua, Capabilities? Capabilities);
     private sealed record Capabilities(bool YoutubeWs, bool AdvancedGameFilter);
     private sealed record Compatibility(bool Supported, string? Reason);
@@ -1553,4 +1907,12 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         [property: JsonRequired] string Theme, [property: JsonRequired] bool Startup,
         [property: JsonRequired] bool CloseToTray, [property: JsonRequired] bool MinimizeToTray,
         [property: JsonRequired] bool Updates, [property: JsonRequired] string Interval, [property: JsonRequired] string Channel);
+    private sealed record GeneralSettingsPatch(
+        string? Theme,
+        bool? Startup,
+        bool? CloseToTray,
+        bool? MinimizeToTray,
+        bool? Updates,
+        string? Interval,
+        string? Channel);
 }

@@ -29,7 +29,7 @@ public partial class PreviewWindow : Window
         ["telegram"] = "https://github.com/Flowseal/tg-ws-proxy/releases",
         ["manager"] = "https://github.com/Valturere/zapretmanager-desktop/releases",
         ["guide"] = "https://github.com/Flowseal/tg-ws-proxy",
-        ["license"] = "https://www.gnu.org/licenses/gpl-3.0.html",
+        ["license"] = "https://github.com/Valturere/zapretmanager-desktop/blob/main/LICENSE",
     };
 
     private readonly Stopwatch startup = Stopwatch.StartNew();
@@ -121,10 +121,39 @@ public partial class PreviewWindow : Window
             web.Settings.AreDevToolsEnabled = false;
             web.Settings.AreHostObjectsAllowed = false;
             web.Settings.AreDefaultContextMenusEnabled = false;
-            web.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            web.Settings.AreBrowserAcceleratorKeysEnabled = true;
+            web.Settings.IsZoomControlEnabled = false;
+            web.Settings.IsPinchZoomEnabled = false;
             web.Settings.IsStatusBarEnabled = false;
             web.Settings.IsPasswordAutosaveEnabled = false;
             web.Settings.IsGeneralAutofillEnabled = false;
+            view.PreviewKeyDown += (_, args) =>
+            {
+                var key = args.Key == System.Windows.Input.Key.System ? args.SystemKey : args.Key;
+                var mods = System.Windows.Input.Keyboard.Modifiers;
+                var ctrlOnly = mods.HasFlag(System.Windows.Input.ModifierKeys.Control) && !mods.HasFlag(System.Windows.Input.ModifierKeys.Alt);
+                if (ctrlOnly && (key == System.Windows.Input.Key.F || key == System.Windows.Input.Key.S))
+                {
+                    args.Handled = true;
+                    var action = key == System.Windows.Input.Key.F ? "find" : "save";
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (ready && ReferenceEquals(view, browser) && view.CoreWebView2 is { } activeWeb)
+                        {
+                            activeWeb.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "shortcut", action }));
+                        }
+                    });
+                    return;
+                }
+                if (key is System.Windows.Input.Key.F3 or System.Windows.Input.Key.F5 or System.Windows.Input.Key.F7 or System.Windows.Input.Key.F12 ||
+                    (ctrlOnly && key is System.Windows.Input.Key.R or System.Windows.Input.Key.P or System.Windows.Input.Key.G
+                        or System.Windows.Input.Key.H or System.Windows.Input.Key.J or System.Windows.Input.Key.D
+                        or System.Windows.Input.Key.U or System.Windows.Input.Key.O or System.Windows.Input.Key.N
+                        or System.Windows.Input.Key.T or System.Windows.Input.Key.W))
+                {
+                    args.Handled = true;
+                }
+            };
             web.SetVirtualHostNameToFolderMapping(Host, assets, CoreWebView2HostResourceAccessKind.Deny);
             web.NavigationStarting += (_, args) => args.Cancel = args.Uri != Entry;
             web.FrameNavigationStarting += (_, args) => args.Cancel = true;

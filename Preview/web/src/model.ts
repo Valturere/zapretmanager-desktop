@@ -18,13 +18,15 @@ export type LinkId =
   | 'bolvanZapret'
   | 'bolvanZapret2'
   | 'windivert'
-  | 'hyperion';
+  | 'hyperion'
+  | 'dotnetNotices';
 export type ComponentComparisonStatus =
   | 'not-installed'
   | 'unchecked'
   | 'up-to-date'
   | 'update-available'
   | 'ahead'
+  | 'incompatible'
   | 'unknown'
   | 'error';
 
@@ -106,6 +108,9 @@ export interface InstalledComponent {
   updateAvailable?: boolean;
   comparisonStatus?: ComponentComparisonStatus;
   checkError?: string | null;
+  isStale?: boolean;
+  lastCheckedAt?: string | null;
+  lastAttemptAt?: string | null;
 }
 
 export interface ZapretEngine {
@@ -142,6 +147,9 @@ export interface ZapretComponent {
   updateAvailable?: boolean;
   comparisonStatus?: ComponentComparisonStatus;
   checkError?: string | null;
+  isStale?: boolean;
+  lastCheckedAt?: string | null;
+  lastAttemptAt?: string | null;
 }
 
 export interface TelegramSettings {
@@ -190,6 +198,8 @@ export interface GeneralSettings {
   interval: string;
   channel: UpdateChannel;
 }
+
+export type GeneralSettingsPatch = Partial<GeneralSettings>;
 
 export interface Snapshot {
   scenario: Scenario;

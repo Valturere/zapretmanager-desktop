@@ -1,7 +1,10 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { sendToHost } from './contract';
-import type { BackendRequest, LicensesResponse, ReleasePage, ReleaseQuery, RestartRequiredResponse, WorkspaceAdapter } from './contract';
+import type {
+  BackendRequest, LicensesResponse, ListStatusResponse, OpenedListDocument, ReleasePage, ReleaseQuery,
+  SaveListResponse, WorkspaceAdapter,
+} from './contract';
 import type { ListId, Page, Snapshot } from './model';
 import './styles/theme.css';
 import './styles/controls.css';
@@ -13,10 +16,22 @@ type Request =
   | BackendRequest
   | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
   | { operation: 'readList'; payload: { id: ListId } }
+  | { operation: 'openList'; payload: { id: ListId } }
+  | { operation: 'readListChunk'; payload: { id: ListId; revision: string; offset: number } }
+  | { operation: 'checkListStatus'; payload: { id: ListId; revision: string } }
+  | { operation: 'openListInNotepad'; payload: { id: ListId } }
+  | { operation: 'beginSaveList'; payload: { id: ListId; revision: string; totalChars: number } }
+  | { operation: 'appendSaveListChunk'; payload: { token: string; chunk: string } }
+  | { operation: 'commitSaveList'; payload: { token: string } }
   | { operation: 'readTelegramLog'; payload: Record<string, never> }
   | { operation: 'readLicenses'; payload: Record<string, never> };
+
+const SAVE_CHUNK_CHARS = 128 * 1024;
 type Result = { type: 'response'; id: string; ok: boolean; data?: unknown; error?: string };
-type Message = Result | { type: 'snapshot'; state: Snapshot; page?: Page };
+type Message =
+  | Result
+  | { type: 'snapshot'; state: Snapshot; page?: Page }
+  | { type: 'shortcut'; action: 'find' | 'save' };
 
 const root = createRoot(document.getElementById('root')!);
 const listeners = new Set<() => void>();
@@ -75,14 +90,91 @@ const adapter: WorkspaceAdapter = {
   loadZapretReleases: async (payload, signal) =>
     await request({ operation: 'loadZapretReleases', payload }, signal) as ReleasePage,
   readList: async id => await request({ operation: 'readList', payload: { id } }) as string,
-  writeList: async (id, value, original) =>
-    await request({ operation: 'saveList', payload: { id, value, original } }) as RestartRequiredResponse,
+  openList: async id => {
+    const first = await request({ operation: 'openList', payload: { id } }) as {
+      supported: boolean;
+      tooLarge: boolean;
+      revision: string;
+      byteLength: number;
+      encoding: string;
+      lineEnding?: string;
+      totalChars: number;
+      chunk: string;
+      nextOffset: number | null;
+      maxBytes?: number;
+      message?: string;
+    };
+    if (!first.supported) {
+      return {
+        supported: false,
+        tooLarge: first.tooLarge,
+        revision: first.revision,
+        byteLength: first.byteLength,
+        encoding: first.encoding,
+        lineEnding: first.lineEnding,
+        content: '',
+        maxBytes: first.maxBytes,
+        message: first.message,
+      } satisfies OpenedListDocument;
+    }
+    const parts: string[] = [first.chunk];
+    let offset = first.nextOffset;
+    while (offset !== null && offset !== undefined) {
+      const next = await request({ operation: 'readListChunk', payload: { id, revision: first.revision, offset } }) as {
+        chunk: string;
+        nextOffset: number | null;
+      };
+      parts.push(next.chunk);
+      offset = next.nextOffset;
+    }
+    return {
+      supported: true,
+      tooLarge: false,
+      revision: first.revision,
+      byteLength: first.byteLength,
+      encoding: first.encoding,
+      lineEnding: first.lineEnding,
+      content: parts.join(''),
+      maxBytes: first.maxBytes,
+    } satisfies OpenedListDocument;
+  },
+  checkListStatus: async (id, revision) =>
+    await request({ operation: 'checkListStatus', payload: { id, revision } }) as ListStatusResponse,
+  openListInNotepad: async id => {
+    await request({ operation: 'openListInNotepad', payload: { id } });
+  },
+  writeList: async (id, value, original, revision) => {
+    if (value.length <= SAVE_CHUNK_CHARS) {
+      return await request({
+        operation: 'saveList',
+        payload: revision ? { id, value, revision } : { id, value, original },
+      }) as SaveListResponse;
+    }
+    const started = await request({
+      operation: 'beginSaveList',
+      payload: { id, revision: revision ?? '', totalChars: value.length },
+    }) as { token: string };
+    for (let pos = 0; pos < value.length; pos += SAVE_CHUNK_CHARS) {
+      await request({
+        operation: 'appendSaveListChunk',
+        payload: { token: started.token, chunk: value.slice(pos, pos + SAVE_CHUNK_CHARS) },
+      });
+    }
+    return await request({
+      operation: 'commitSaveList',
+      payload: { token: started.token },
+    }) as SaveListResponse;
+  },
   readTelegramLog: async () => await request({ operation: 'readTelegramLog', payload: {} }) as string,
   readLicenses: async () => await request({ operation: 'readLicenses', payload: {} }) as LicensesResponse,
 };
 
 window.chrome?.webview?.addEventListener('message', (event: Event) => {
   const message = (event as MessageEvent<Message>).data;
+  if (message?.type === 'shortcut') {
+    window.dispatchEvent(new CustomEvent('zm:shortcut', { detail: message.action }));
+    return;
+  }
   if (message?.type === 'response') pending.get(message.id)?.(message);
   if (message?.type !== 'snapshot') return;
   const initial = snapshot === undefined;

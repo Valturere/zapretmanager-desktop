@@ -1,7 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { PointerEvent, ReactNode } from 'react';
 
-// Adapted from FrameFlow's src/app/ui/Controls.tsx (GPL-3.0).
 export function ScrollArea({ children, label, className = '', tabIndex = 0 }: {
   children: ReactNode; label: string; className?: string; tabIndex?: number;
 }) {

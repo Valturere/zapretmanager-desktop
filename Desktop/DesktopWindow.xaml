@@ -59,6 +59,9 @@
                     <Button Style="{StaticResource CloseButton}" Content="&#xE8BB;" Click="CloseWindow"
                             AutomationProperties.Name="Закрыть" />
                 </StackPanel>
+                <TextBlock DockPanel.Dock="Left" Text="ZapretManager" VerticalAlignment="Center"
+                           Margin="14,0,0,0" FontSize="12" FontWeight="Normal" Opacity="0.88"
+                           IsHitTestVisible="False" />
                 <Border />
             </DockPanel>
         </Border>

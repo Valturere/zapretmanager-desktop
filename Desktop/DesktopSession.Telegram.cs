@@ -94,7 +94,19 @@ internal sealed partial class DesktopSession
                 request.Action == "reinstall" && release.LatestVersion != installedVersion)
                 throw new InvalidOperationException("Выбранное действие не соответствует доступной версии TG WS Proxy.");
             staged = await proxy.DownloadReleaseAsync(release.DownloadUrl, release.LatestVersion, token, release.DownloadDigest);
-            _telegramAvailable = release;
+            var nowUtc = GetUtcNow();
+            _updateState = _updateState with
+            {
+                Telegram = new ComponentUpdateCacheEntry(
+                    AvailableVersion: release.LatestVersion,
+                    CandidateCompatible: !string.IsNullOrWhiteSpace(release.DownloadUrl),
+                    LastAttemptUtc: nowUtc,
+                    LastSuccessUtc: nowUtc,
+                    LastError: null,
+                    DownloadUrl: release.DownloadUrl,
+                    DownloadDigest: release.DownloadDigest)
+            };
+            _updateCache.Save(_updateState);
         }
         else
         {
@@ -121,8 +133,8 @@ internal sealed partial class DesktopSession
             }
         }
 
-        _settings.LastTgWsProxyExecutablePath = executable;
-        settingsService.SaveMigrated(_settings);
+        UpdateSettings(s => s.LastTgWsProxyExecutablePath = executable);
+        InvalidateTelegramCache();
         var verb = request.Action switch
         {
             "rollback" => "откачен к резервной версии",
@@ -145,10 +157,39 @@ internal sealed partial class DesktopSession
         if (action == "update")
         {
             var currentVersion = GetManagerDisplayVersion();
-            var info = _managerAvailable is { IsUpdateAvailable: true, DownloadUrl: not null }
-                ? _managerAvailable
-                : await _managerUpdates.GetUpdateInfoAsync(currentVersion, token);
-            _managerAvailable = info;
+            var cachedManager = _updateState.Manager;
+            ManagerUpdateInfo info;
+            if (cachedManager is { CandidateCompatible: true, AvailableVersion: not null, DownloadUrl: not null } &&
+                ReleaseVersion.IsNewer(cachedManager.AvailableVersion, currentVersion))
+            {
+                info = new ManagerUpdateInfo
+                {
+                    CurrentVersion = currentVersion,
+                    LatestVersion = cachedManager.AvailableVersion,
+                    IsUpdateAvailable = true,
+                    DownloadUrl = cachedManager.DownloadUrl,
+                    DownloadDigest = cachedManager.DownloadDigest,
+                    AssetFileName = cachedManager.AssetFileName ?? "ZapretManager.exe"
+                };
+            }
+            else
+            {
+                info = await _managerUpdates.GetUpdateInfoAsync(currentVersion, token);
+                var nowUtc = GetUtcNow();
+                _updateState = _updateState with
+                {
+                    Manager = new ComponentUpdateCacheEntry(
+                        AvailableVersion: info.LatestVersion,
+                        CandidateCompatible: !string.IsNullOrWhiteSpace(info.DownloadUrl),
+                        LastAttemptUtc: nowUtc,
+                        LastSuccessUtc: nowUtc,
+                        LastError: null,
+                        DownloadUrl: info.DownloadUrl,
+                        DownloadDigest: info.DownloadDigest,
+                        AssetFileName: info.AssetFileName)
+                };
+                _updateCache.Save(_updateState);
+            }
 
             if (!info.IsUpdateAvailable || string.IsNullOrWhiteSpace(info.DownloadUrl))
             {
@@ -292,28 +333,44 @@ internal sealed partial class DesktopSession
             }
         }
 
-        _settings.LastTgWsProxyExecutablePath = null;
-        settingsService.SaveMigrated(_settings);
-        _telegramAvailable = null;
+        UpdateSettings(s => s.LastTgWsProxyExecutablePath = null);
+        InvalidateTelegramCache();
+        _updateState = _updateState with { Telegram = null };
+        _updateCache.Save(_updateState);
         Log("TG WS Proxy удалён.");
         PushNotice("TG WS Proxy удалён. Автозапуск и конфиг очищены.", "ok");
     }
 
-    private void SaveTelegram(TelegramSettings update)
+    private object SaveTelegram(TelegramSettings update)
     {
-        var (proxy, executable) = FindTelegram();
-        ApplyTelegramSettings(proxy, executable, update, preserveExistingValidSecret: false);
-        Log("Настройки TG WS Proxy сохранены.");
-        PushNotice("Настройки TG WS Proxy сохранены.", "ok");
+        EnsureLiveOperation();
+        var proxy = CreateTgWsProxyService();
+        var executable = proxy.ResolveExecutablePath(_settings.LastTgWsProxyExecutablePath);
+        if (executable is null)
+        {
+            // Even when TG WS Proxy is not installed yet, persist the auto-check preference cleanly.
+            UpdateSettings(s => s.TgWsProxyAutoCheckUpdatesEnabled = update.CheckUpdates);
+            return new { restartRequired = false };
+        }
+
+        proxy.SelectedExecutablePath = executable;
+        var runtimeConfigChanged = ApplyTelegramSettings(proxy, executable, update, preserveExistingValidSecret: false);
+        InvalidateTelegramCache();
+        var restartRequired = runtimeConfigChanged && proxy.IsRunning(executable);
+        Log(restartRequired
+            ? "Настройки TG WS Proxy сохранены. Для применения перезапустите прокси."
+            : "Настройки TG WS Proxy сохранены.");
+        return new { restartRequired };
     }
 
-    private void ApplyTelegramSettings(
+    private bool ApplyTelegramSettings(
         TgWsProxyService proxy,
         string executable,
         TelegramSettings update,
         bool preserveExistingValidSecret)
     {
         var existing = proxy.ReadConfig(migrate: false);
+        var beforeFingerprint = BuildTelegramRuntimeFingerprint(existing);
         var secret = update.Secret?.Trim() ?? string.Empty;
         if (preserveExistingValidSecret &&
             existing.Secret.Length == 32 &&
@@ -355,15 +412,34 @@ internal sealed partial class DesktopSession
         existing.LogMaxMegabytes = ParseInteger(update.LogSize, 1, 1000);
         existing.AutoStart = update.Autostart;
 
+        var afterFingerprint = BuildTelegramRuntimeFingerprint(existing);
         proxy.SaveConfig(existing);
         if (proxy.IsAutoStartEnabled(executable) != update.Autostart)
         {
             proxy.SetAutoStartEnabled(executable, update.Autostart);
         }
 
-        _settings.TgWsProxyAutoCheckUpdatesEnabled = update.CheckUpdates;
-        settingsService.SaveMigrated(_settings);
+        UpdateSettings(s => s.TgWsProxyAutoCheckUpdatesEnabled = update.CheckUpdates);
+        return !string.Equals(beforeFingerprint, afterFingerprint, StringComparison.Ordinal);
     }
+
+    private static string BuildTelegramRuntimeFingerprint(TgWsProxyConfig config) => string.Join("|",
+        config.Host,
+        config.Port.ToString(CultureInfo.InvariantCulture),
+        config.Secret,
+        string.Join(",", config.DcIpRules),
+        config.EnableCfProxy,
+        string.Join(",", config.UserCfProxyDomains),
+        config.UserCfProxyDomainEnabled,
+        string.Join(",", config.WorkerDomains),
+        config.WorkerEnabled,
+        config.Http2Enabled,
+        config.DisableTls,
+        config.ForceTestDc,
+        config.VerboseLogging,
+        config.BufferKilobytes,
+        config.PoolSize,
+        config.LogMaxMegabytes);
 
     private async Task RunAutomaticTelegramAsync(TelegramSettings draft, CancellationToken token)
     {
@@ -377,7 +453,19 @@ internal sealed partial class DesktopSession
         try
         {
             release = await proxy.GetReleaseInfoAsync(installedVersion, token);
-            _telegramAvailable = release;
+            var nowUtc = GetUtcNow();
+            _updateState = _updateState with
+            {
+                Telegram = new ComponentUpdateCacheEntry(
+                    AvailableVersion: release.LatestVersion,
+                    CandidateCompatible: !string.IsNullOrWhiteSpace(release.DownloadUrl),
+                    LastAttemptUtc: nowUtc,
+                    LastSuccessUtc: nowUtc,
+                    LastError: null,
+                    DownloadUrl: release.DownloadUrl,
+                    DownloadDigest: release.DownloadDigest)
+            };
+            _updateCache.Save(_updateState);
             if (release.IsUpdateAvailable && !string.IsNullOrWhiteSpace(release.DownloadUrl))
             {
                 needsInstallOrUpdate = true;

@@ -26,18 +26,20 @@ export function FormActions({ label, dirty, invalid, save, reset }: {
   </div>, host);
 }
 
-export function integerError(value: string, min: number, max: number) {
+export function integerError(value: string, min: number, max: number): string | false {
   return !/^\d+$/.test(value) || Number(value) < min || Number(value) > max ? `Введите число от ${min} до ${max}.` : false;
 }
 
-export function TextLines({ label, value, onChange, disabled, placeholder, className = '' }: {
-  label: string; value: string; onChange: (value: string) => void; disabled?: boolean; placeholder?: string; className?: string;
+export function TextLines({ label, value, onChange, onBlur, disabled, placeholder, className = '' }: {
+  label: string; value: string; onChange: (value: string) => void; onBlur?: () => void; disabled?: boolean; placeholder?: string; className?: string;
 }) {
   return <ScrollArea label={label} tabIndex={-1} className={'inline-editor ' + className}>
     <div className="textarea-mirror">
       <pre aria-hidden>{value + '\n'}</pre>
       <textarea aria-label={label} spellCheck={false} value={value}
-        disabled={disabled} placeholder={placeholder} onChange={event => onChange(event.target.value)} />
+        disabled={disabled} placeholder={placeholder}
+        onChange={event => onChange(event.target.value)}
+        onBlur={onBlur} />
     </div>
   </ScrollArea>;
 }

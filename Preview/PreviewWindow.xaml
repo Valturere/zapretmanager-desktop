@@ -59,6 +59,8 @@
                     <Button Style="{StaticResource CloseButton}" Content="&#xE8BB;" Click="CloseWindow"
                             AutomationProperties.Name="Закрыть" />
                 </StackPanel>
+                <TextBlock DockPanel.Dock="Left" Text="ZapretManager" VerticalAlignment="Center"
+                           Margin="14,0,4,0" FontSize="12" Opacity="0.88" IsHitTestVisible="False" />
                 <Button x:Name="PreviewActions" DockPanel.Dock="Left" Style="{StaticResource CaptionButton}"
                         Width="86" Margin="4,0,0,0" FontFamily="Segoe UI" FontSize="11"
                         AutomationProperties.Name="Действия Preview" Click="OpenPreviewActions">

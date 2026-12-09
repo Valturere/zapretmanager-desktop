@@ -115,7 +115,7 @@ export function Overview() {
             <small>{updates.length ? updates.map(({ id }) => componentNames[id]).join(', ') : 'Текущий канал · ' + (state.general.channel === 'stable' ? 'стабильный' : 'предварительный')}</small></div>
           {(() => {
             const statuses = [components.zapret.comparisonStatus, components.telegram.comparisonStatus, components.manager.comparisonStatus];
-            const hasError = statuses.some(s => s === 'error');
+            const hasError = statuses.some(s => s === 'error' || s === 'incompatible');
             const anyChecked = ctx.preview
               || statuses.some(s => s && s !== 'unchecked' && s !== 'not-installed')
               || !!(components.zapret.available || components.manager.available || components.telegram.available);

@@ -1,11 +1,12 @@
 import {
-  Activity, Box, CircleHelp, FlaskConical, Gauge, Globe2, ListFilter, Send, Settings2, Zap,
+  Activity, Box, CircleHelp, FlaskConical, Gauge, Globe2, ListFilter, Send, Settings2,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { sendToHost } from './contract';
 import type { WorkspaceAdapter } from './contract';
 import { activeProbe } from './probe';
 import type { Page, Scenario, Tone } from './model';
+import { availableUpdates } from './releases';
 import { Components } from './pages/Components';
 import { Diagnostics } from './pages/Diagnostics';
 import { Network } from './pages/Network';
@@ -46,17 +47,32 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
   const [notice, setNotice] = useState<{ text: string; tone: Tone } | null>(null);
   const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches);
   const dirty = useRef(false);
+  const flushRef = useRef<(() => Promise<void>) | null>(null);
   const currentPage = useRef(page);
   const registerDirty = useCallback((value: boolean) => { dirty.current = value; }, []);
+  const registerFlush = useCallback((fn: (() => Promise<void>) | null) => { flushRef.current = fn; }, []);
   const firstRender = useRef(true);
   const active = navigation.find(item => item.id === page)!;
   const Screen = active.screen;
   const theme = state.general.theme === 'system' ? systemLight ? 'light' : 'dark' : state.general.theme;
   const activeIssue = state.zapret === 'error';
+  const hasUpdates = availableUpdates(state).length > 0;
   const run = activeProbe(state);
   const buildKey = page === 'profiles' ? state.components.zapret.installation?.identity : '';
 
   useLayoutEffect(() => { currentPage.current = page; }, [page]);
+
+  useEffect(() => {
+    const blockedCtrlCodes = new Set(['KeyF', 'KeyS', 'KeyP', 'KeyR', 'KeyG', 'KeyU', 'KeyH', 'KeyJ', 'KeyD', 'KeyO']);
+    const blockedFnKeys = new Set(['F3', 'F5', 'F7', 'F12']);
+    function guardBrowserShortcuts(event: KeyboardEvent) {
+      if (blockedFnKeys.has(event.key) || ((event.ctrlKey || event.metaKey) && !event.altKey && blockedCtrlCodes.has(event.code))) {
+        event.preventDefault();
+      }
+    }
+    window.addEventListener('keydown', guardBrowserShortcuts, { capture: true });
+    return () => window.removeEventListener('keydown', guardBrowserShortcuts, { capture: true });
+  }, []);
 
   useEffect(() => {
     const query = matchMedia('(prefers-color-scheme: light)');
@@ -79,18 +95,23 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
       const message = (event as MessageEvent).data;
       if (message?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
       if (message?.type !== 'prepareRelease' || !Number.isInteger(message.request)) return;
-      const snapshot = adapter.getSnapshot();
-      const busy = preview && (snapshot.operation || activeProbe(snapshot) || snapshot.diagnostic.busy);
-      if (dirty.current || busy || document.querySelector('dialog[open]')) {
-        notify(dirty.current ? 'Сначала сохраните или отмените изменения.'
-          : busy ? 'Дождитесь завершения операции или отмените её.'
-            : 'Сначала закройте диалог.', 'warn');
-        sendToHost({ type: 'releaseResponse', request: message.request });
-        return;
-      }
-      sendToHost(preview
-        ? { type: 'releaseResponse', request: message.request, resume: { page: currentPage.current, snapshot } }
-        : { type: 'releaseResponse', request: message.request, page: currentPage.current });
+      void (async () => {
+        if (flushRef.current) {
+          try { await flushRef.current(); } catch { }
+        }
+        const snapshot = adapter.getSnapshot();
+        const busy = preview && (snapshot.operation || activeProbe(snapshot) || snapshot.diagnostic.busy);
+        if (dirty.current || busy || document.querySelector('dialog[open]')) {
+          notify(dirty.current ? 'Проверьте несохранённые или некорректные поля.'
+            : busy ? 'Дождитесь завершения операции или отмените её.'
+              : 'Сначала закройте диалог.', 'warn');
+          sendToHost({ type: 'releaseResponse', request: message.request });
+          return;
+        }
+        sendToHost(preview
+          ? { type: 'releaseResponse', request: message.request, resume: { page: currentPage.current, snapshot } }
+          : { type: 'releaseResponse', request: message.request, page: currentPage.current });
+      })();
     }
     host?.addEventListener('message', receive);
     return () => {
@@ -118,10 +139,15 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
 
   function switchPage(next: Page) {
     if (next === page) return;
-    if (!dirty.current) setPage(next);
-    else confirm(workspace, 'Оставить несохранённые изменения?',
-      'Черновик этой страницы будет сброшен. Чтобы сохранить его, вернитесь к форме.',
-      'Не сохранять', () => setPage(next), true);
+    void (async () => {
+      if (flushRef.current) {
+        try { await flushRef.current(); } catch { }
+      }
+      if (!dirty.current) setPage(next);
+      else confirm(workspace, 'Оставить некорректные изменения?',
+        'На странице есть несохранённые значения с ошибками проверки. При переходе они будут сброшены.',
+        'Перейти без сохранения', () => setPage(next), true);
+    })();
   }
 
   function switchScenario(next: Scenario) {
@@ -138,26 +164,30 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
   const workspace = {
     state, preview, navigate: switchPage, dispatch: adapter.dispatch, invoke: adapter.invoke,
     loadZapretReleases: adapter.loadZapretReleases,
-    readList: adapter.readList, writeList: adapter.writeList, readTelegramLog: adapter.readTelegramLog,
-    readLicenses: adapter.readLicenses,
-    dialog: setSheet, notify, registerDirty,
+    readList: adapter.readList, openList: adapter.openList, checkListStatus: adapter.checkListStatus,
+    openListInNotepad: adapter.openListInNotepad, writeList: adapter.writeList,
+    readTelegramLog: adapter.readTelegramLog, readLicenses: adapter.readLicenses,
+    dialog: setSheet, notify, registerDirty, registerFlush,
   };
 
   function nav(items: typeof navigation[number][]) {
-    return items.map(({ id, label, icon: Icon }) => <button key={id} type="button" className="nav-item"
-      aria-current={page === id ? 'page' : undefined} aria-label={label} onClick={() => switchPage(id)}>
-      <Icon size={16} aria-hidden /><span className="nav-name" aria-hidden>{label}</span>
-      {id === 'diagnostics' && activeIssue && <i className="nav-alert" />}
-    </button>);
+    return items.map(({ id, label, icon: Icon }) => {
+      const showUpdateDot = id === 'components' && hasUpdates;
+      const ariaLabel = showUpdateDot ? `${label} — доступны обновления` : label;
+      return <button key={id} type="button" className="nav-item"
+        aria-current={page === id ? 'page' : undefined} aria-label={ariaLabel}
+        title={showUpdateDot ? 'Доступны обновления компонентов' : undefined}
+        onClick={() => switchPage(id)}>
+        <Icon size={16} aria-hidden /><span className="nav-name" aria-hidden>{label}</span>
+        {id === 'diagnostics' && activeIssue && <i className="nav-alert" aria-hidden />}
+        {showUpdateDot && <i className="nav-alert nav-update-dot" aria-hidden />}
+      </button>;
+    });
   }
 
   return <WorkspaceContext.Provider value={workspace}>
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="branding">
-          <div className="brand-mark"><Zap size={19} aria-hidden /></div>
-          <strong className="brand-copy">ZapretManager</strong>
-        </div>
         <nav aria-label="Основная навигация">
           <div className="nav-group"><div className="nav-label">Управление</div>{nav(navigation.slice(0, 4))}</div>
           <div className="nav-group"><div className="nav-label">Система</div>{nav(navigation.slice(4))}</div>
@@ -172,7 +202,6 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
       <div className="workspace">
         <main key={`${page}/${reset}/${buildKey ?? ''}`} className={page === 'profiles' ? 'main table-main' : 'main scroll-main'}>
           {page === 'profiles' ? <Screen /> : <ScrollArea label={active.label} className="page-scroll"><Screen /></ScrollArea>}
-          {['telegram', 'network', 'settings'].includes(page) && <div id="form-footer" />}
         </main>
         <footer className="status-bar">
           <Status tone={activeIssue ? 'error' : state.zapret === 'stopped' ? 'muted' : 'ok'}>

@@ -1,12 +1,13 @@
-import { Pencil, RotateCcw } from 'lucide-react';
+import { Pencil, RotateCcw, RotateCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useAutosaveCoordinator } from '../autosave';
 import type { MaintenanceTool, RestartRequiredResponse } from '../contract';
 import { defaultPorts, listNames, networkDefaults } from '../demo';
 import { editList } from '../list-editor';
-import type { ListId } from '../model';
-import { Button, Input, PageHeader, Section, Setting, Status, Switch } from '../ui/primitives';
+import type { ListId, NetworkSettings } from '../model';
+import { Button, Callout, Input, PageHeader, Section, Setting, Status, Switch } from '../ui/primitives';
 import { Select } from '../ui/Select';
-import { confirm, promptRestartZapret, useDraft, useWorkspace } from '../workspace';
-import { FormActions } from './form-parts';
+import { confirm, promptRestartZapret, useWorkspace } from '../workspace';
 
 const dns = [
   { value: 'system', label: 'Как в Windows' }, { value: 'cloudflare', label: 'Cloudflare · 1.1.1.1' },
@@ -24,6 +25,7 @@ const fakes = (type: 'discord' | 'game') => ['default', 'balanced', 'compatibili
     reason: index === 4 ? 'Требуется совместимая версия Zapret' : undefined }));
 
 function validPorts(value: string) {
+  if (!value.trim()) return false;
   return value.trim().split(/[,\s]+/).every(part => {
     if (!/^\d{1,5}(?:[-–]\d{1,5})?$/.test(part)) return false;
     const [start, end = start] = part.split(/[-–]/).map(Number);
@@ -33,30 +35,125 @@ function validPorts(value: string) {
 
 function validAddress(value: string) {
   if (!value || /[^\da-f.:]/i.test(value)) return false;
+  if (!value.includes('.') && !value.includes(':')) return false;
+  if (value.includes('.')) {
+    const parts = value.split('.');
+    if (parts.length !== 4 || parts.some(p => !/^\d{1,3}$/.test(p) || Number(p) > 255)) return false;
+  }
   try {
     const url = new URL(value.includes(':') ? `http://[${value}]/` : `http://${value}/`);
     return value.includes(':') ? url.hostname.startsWith('[') : url.hostname === value;
   } catch { return false; }
 }
 
+function validateNetwork(draft: NetworkSettings, advanced: boolean) {
+  const custom = draft.dns === 'custom';
+  const tcp = advanced && (draft.game === 'all' || draft.game === 'tcp');
+  const udp = advanced && (draft.game === 'all' || draft.game === 'udp');
+  const primaryError: string | false = custom && !validAddress(draft.primary) ? 'Укажите корректный IPv4 или IPv6.' : false;
+  const secondaryError: string | false = custom && !!draft.secondary && !validAddress(draft.secondary) ? 'Укажите корректный IPv4 или IPv6.' : false;
+  const dohError: string | false = custom && draft.doh && !URL.canParse(draft.dohUrl) ? 'Укажите полный HTTPS-адрес.' : false;
+  const dohSchemeError: string | false = custom && draft.doh && URL.canParse(draft.dohUrl) && new URL(draft.dohUrl).protocol !== 'https:' ? 'Для DoH требуется HTTPS.' : false;
+  const portMessage = 'Укажите порты 1–65535 или диапазоны, например 27000–27200.';
+  const tcpError: string | false = tcp && !validPorts(draft.tcpPorts) ? portMessage : false;
+  const udpError: string | false = udp && !validPorts(draft.udpPorts) ? portMessage : false;
+  const valid = !(primaryError || secondaryError || dohError || dohSchemeError || tcpError || udpError);
+  return { custom, tcp, udp, primaryError, secondaryError, dohError, dohSchemeError, tcpError, udpError, valid };
+}
+
 export function Network() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
   const installed = !!state.components.zapret.installation;
-  async function persistNetwork(payload: typeof state.network) {
+  const zapretRunning = state.zapret === 'running' || state.zapret === 'service';
+  const capabilities = state.components.zapret.installation?.engine.capabilities;
+  const compatible = !!capabilities?.youtubeWs;
+  const advanced = !!capabilities?.advancedGameFilter;
+
+  const [draft, setDraft] = useState<NetworkSettings>(state.network);
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [restartNeeded, setRestartNeeded] = useState(false);
+  const lastSavedRef = useRef<NetworkSettings>(state.network);
+
+  useEffect(() => {
+    if (!zapretRunning && restartNeeded) setRestartNeeded(false);
+  }, [zapretRunning, restartNeeded]);
+
+  const persistNetwork = useCallback(async (payload: NetworkSettings) => {
     if (ctx.preview || !ctx.invoke) {
       dispatch({ operation: 'saveNetwork', payload });
+      lastSavedRef.current = payload;
       return;
     }
-    try {
-      const response = await ctx.invoke<RestartRequiredResponse | null>({ operation: 'saveNetwork', payload });
-      if (response?.restartRequired) {
-        promptRestartZapret(ctx, 'Сетевые параметры сохранены. Чтобы новые правила начали действовать, перезапустите работающий Zapret.');
-      }
-    } catch {
-      // Notice already emitted by adapter.invoke
+    const response = await ctx.invoke<RestartRequiredResponse | null>({ operation: 'saveNetwork', payload });
+    lastSavedRef.current = payload;
+    if (response?.restartRequired) {
+      setRestartNeeded(true);
+    }
+  }, [ctx, dispatch]);
+
+  const autosave = useAutosaveCoordinator<NetworkSettings>(persistNetwork, !!state.operation);
+
+  // Sync external updates (e.g. tray DNS toggle or recovery) when draft has no local uncommitted divergence.
+  useEffect(() => {
+    const prev = lastSavedRef.current;
+    const same = (Object.keys(prev) as (keyof NetworkSettings)[]).every(k => prev[k] === state.network[k]);
+    if (!same) {
+      lastSavedRef.current = state.network;
+      setDraft(state.network);
+    }
+  }, [state.network]);
+
+  const validation = validateNetwork(draft, advanced);
+  const hasUncommittedInvalid = !validation.valid &&
+    (Object.keys(draft) as (keyof NetworkSettings)[]).some(k => draft[k] !== state.network[k]);
+
+  useEffect(() => {
+    ctx.registerDirty(hasUncommittedInvalid);
+    return () => ctx.registerDirty(false);
+  }, [hasUncommittedInvalid, ctx]);
+
+  useEffect(() => {
+    ctx.registerFlush(autosave.flush);
+    return () => ctx.registerFlush(null);
+  }, [autosave.flush, ctx]);
+
+  function commitImmediate(next: NetworkSettings) {
+    setDraft(next);
+    const check = validateNetwork(next, advanced);
+    if (check.valid) {
+      autosave.enqueue(next);
+    } else {
+      autosave.cancelScheduled();
     }
   }
+
+  function updateTextField<K extends keyof NetworkSettings>(key: K, value: NetworkSettings[K]) {
+    const next = { ...draft, [key]: value };
+    setDraft(next);
+    const check = validateNetwork(next, advanced);
+    if (check.valid) {
+      autosave.schedule(next, 650);
+    } else {
+      autosave.cancelScheduled();
+    }
+  }
+
+  function blurTextField(field: string) {
+    setTouched(current => ({ ...current, [field]: true }));
+    const check = validateNetwork(draft, advanced);
+    if (check.valid) {
+      void autosave.flush();
+    }
+  }
+
+  function revertLastValid() {
+    autosave.cancelScheduled();
+    autosave.state.clearError();
+    setDraft(state.network);
+    setTouched({});
+  }
+
   async function runNetworkMaintenance(tool: MaintenanceTool) {
     if (ctx.preview || !ctx.invoke) {
       dispatch({ operation: 'maintenance', payload: { tool } });
@@ -71,20 +168,7 @@ export function Network() {
       // Notice already emitted by adapter.invoke
     }
   }
-  const { draft, dirty, set, setDraft, reset, save } = useDraft(state.network, payload => { void persistNetwork(payload); });
-  const custom = draft.dns === 'custom';
-  const capabilities = state.components.zapret.installation?.engine.capabilities;
-  const compatible = !!capabilities?.youtubeWs;
-  const advanced = !!capabilities?.advancedGameFilter;
-  const tcp = advanced && (draft.game === 'all' || draft.game === 'tcp');
-  const udp = advanced && (draft.game === 'all' || draft.game === 'udp');
-  const primaryError = custom && !validAddress(draft.primary) && 'Укажите корректный IPv4 или IPv6.';
-  const secondaryError = custom && !!draft.secondary && !validAddress(draft.secondary) && 'Укажите корректный IPv4 или IPv6.';
-  const dohError = custom && draft.doh && !URL.canParse(draft.dohUrl) && 'Укажите полный HTTPS-адрес.';
-  const dohSchemeError = custom && draft.doh && URL.canParse(draft.dohUrl) && new URL(draft.dohUrl).protocol !== 'https:' && 'Для DoH требуется HTTPS.';
-  const portMessage = 'Укажите порты 1–65535 или диапазоны, например 27000–27200.';
-  const tcpError = tcp && !validPorts(draft.tcpPorts) && portMessage;
-  const udpError = udp && !validPorts(draft.udpPorts) && portMessage;
+
   const edit = (id: ListId) => () => editList(ctx, id);
   const fakeOptions = (type: 'discord' | 'game') => ctx.preview ? fakes(type)
     : (state.fakeCandidates ?? []).map(name => ({ value: name, label: name }));
@@ -98,27 +182,63 @@ export function Network() {
 
   return <div className="page settings-page">
     <PageHeader title="Сеть" description="DNS, фильтрация трафика и списки исключений." />
-    <Section title="DNS">
+    {restartNeeded && zapretRunning && <Callout tone="warn">
+      <strong>Настройки сети сохранены</strong>
+      <p>Чтобы новые параметры фильтрации начали действовать, перезапустите активный профиль Zapret.</p>
+      <div className="actions" style={{ marginTop: 6 }}>
+        <Button kind="primary" icon={RotateCw} disabled={!!state.operation} onClick={() => {
+          setRestartNeeded(false);
+          dispatch({ operation: 'restartZapret', payload: {} });
+        }}>Применить и перезапустить</Button>
+        <Button kind="quiet" onClick={() => setRestartNeeded(false)}>Позже</Button>
+      </div>
+    </Callout>}
+    {autosave.state.error && <Callout tone="error">
+      <strong>Не удалось сохранить настройки сети</strong>
+      <p>{autosave.state.error}</p>
+      <div className="actions" style={{ marginTop: 6 }}>
+        <Button kind="quiet" onClick={autosave.state.retry}>Повторить</Button>
+        <Button kind="quiet" onClick={revertLastValid}>Вернуть сохранённые</Button>
+      </div>
+    </Callout>}
+    <Section title="DNS" hint="Изменения сохраняются автоматически после проверки адреса.">
       <Setting label="DNS-профиль" hint={legacyRemovedDns ? 'Ранее выбранный встроенный профиль XBOX DNS удалён. Настройки DNS Windows не изменялись — выберите актуальный профиль.' : undefined}>
-        <Select label="DNS-профиль" value={draft.dns} options={effectiveDnsOptions} onChange={value => set('dns', value)} />
+        <Select label="DNS-профиль" value={draft.dns} options={effectiveDnsOptions} onChange={value => {
+          const next: NetworkSettings = { ...draft, dns: value, doh: value === 'system' ? false : draft.doh };
+          if (value === 'custom') setTouched(t => ({ ...t, primary: true }));
+          commitImmediate(next);
+        }} />
       </Setting>
-      {custom && <div className="field-pair">
-        <Setting label="Основной DNS"><Input label="Основной DNS" value={draft.primary} error={primaryError}
-          placeholder="192.0.2.53" onChange={event => set('primary', event.target.value)} /></Setting>
-        <Setting label="Дополнительный DNS"><Input label="Дополнительный DNS" value={draft.secondary} error={secondaryError}
-          placeholder="Необязательно" onChange={event => set('secondary', event.target.value)} /></Setting>
+      {validation.custom && <div className="field-pair">
+        <Setting label="Основной DNS"><Input label="Основной DNS" value={draft.primary}
+          error={touched.primary ? validation.primaryError : false}
+          placeholder="192.0.2.53"
+          onChange={event => updateTextField('primary', event.target.value)}
+          onBlur={() => blurTextField('primary')} /></Setting>
+        <Setting label="Дополнительный DNS"><Input label="Дополнительный DNS" value={draft.secondary}
+          error={touched.secondary ? validation.secondaryError : false}
+          placeholder="Необязательно"
+          onChange={event => updateTextField('secondary', event.target.value)}
+          onBlur={() => blurTextField('secondary')} /></Setting>
       </div>}
       <Setting label="DNS over HTTPS" hint={draft.dns === 'system' ? 'Выберите DNS-профиль, чтобы настроить DoH.' : 'Отправлять DNS-запросы через HTTPS.'}>
-        <Switch label="DNS over HTTPS" checked={draft.doh && draft.dns !== 'system'} disabled={draft.dns === 'system'} onChange={value => set('doh', value)} />
+        <Switch label="DNS over HTTPS" checked={draft.doh && draft.dns !== 'system'} disabled={draft.dns === 'system'}
+          onChange={value => {
+            if (draft.dns === 'custom' && value) setTouched(t => ({ ...t, dohUrl: true }));
+            commitImmediate({ ...draft, doh: value });
+          }} />
       </Setting>
-      {custom && draft.doh && <Setting label="DoH URL"><Input label="DoH URL" value={draft.dohUrl} error={dohError || dohSchemeError}
-        placeholder="https://dns.example.test/dns-query" onChange={event => set('dohUrl', event.target.value)} /></Setting>}
+      {validation.custom && draft.doh && <Setting label="DoH URL"><Input label="DoH URL" value={draft.dohUrl}
+        error={touched.dohUrl ? (validation.dohError || validation.dohSchemeError) : false}
+        placeholder="https://dns.example.test/dns-query"
+        onChange={event => updateTextField('dohUrl', event.target.value)}
+        onBlur={() => blurTextField('dohUrl')} /></Setting>}
     </Section>
     <Section title="IPSet" hint="Ограничивает применение фильтра списком IP-адресов.">
       <Setting label="Режим фильтрации"><Select label="Режим фильтрации IPSet" value={draft.ipset}
         disabled={!ctx.preview && !installed}
         options={[{ value: 'loaded', label: 'Использовать список' }, { value: 'all', label: 'Все адреса' }, { value: 'off', label: 'Выключен' }]}
-        onChange={value => set('ipset', value)} /></Setting>
+        onChange={value => commitImmediate({ ...draft, ipset: value })} /></Setting>
       <Setting label="Текущий список" hint={<Status tone={ipsetLoaded ? 'ok' : 'muted'}>{ipsetLoaded ? 'Активен' : 'Не используется'}</Status>}>
         <div className="actions">
           <Button icon={Pencil} disabled={!ctx.preview && !installed} onClick={edit('ipset')}>Редактировать</Button>
@@ -127,7 +247,7 @@ export function Network() {
         </div>
       </Setting>
       <Setting label="Автообновление IPSet" hint="Проверять список при запуске.">
-        <Switch label="Автообновление IPSet" checked={draft.autoIpSet} onChange={value => set('autoIpSet', value)} />
+        <Switch label="Автообновление IPSet" checked={draft.autoIpSet} onChange={value => commitImmediate({ ...draft, autoIpSet: value })} />
       </Setting>
       <Setting label="Восстановление списка" hint={ctx.preview ? 'Заменяет текущий демонстрационный список стандартным.' : undefined}>
         <Button disabled={!!state.operation || (!ctx.preview && !installed)} onClick={() => confirm(ctx, 'Восстановить стандартный IPSet?',
@@ -137,35 +257,43 @@ export function Network() {
     </Section>
     <Section title="Игровой режим" hint="GameFilter применяется к выбранным протоколам и диапазонам портов.">
       <Setting label="Режим GameFilter"><Select label="Режим GameFilter" value={draft.game} options={games}
-        disabled={!ctx.preview && !state.components.zapret.installation} onChange={value => set('game', value)} /></Setting>
-      {(tcp || udp) && <div className="field-pair">
-        {tcp && <Setting label="TCP-порты"><Input label="TCP-порты" value={draft.tcpPorts} error={tcpError} onChange={event => set('tcpPorts', event.target.value)} /></Setting>}
-        {udp && <Setting label="UDP-порты"><Input label="UDP-порты" value={draft.udpPorts} error={udpError} onChange={event => set('udpPorts', event.target.value)} /></Setting>}
+        disabled={!ctx.preview && !state.components.zapret.installation}
+        onChange={value => commitImmediate({ ...draft, game: value })} /></Setting>
+      {(validation.tcp || validation.udp) && <div className="field-pair">
+        {validation.tcp && <Setting label="TCP-порты"><Input label="TCP-порты" value={draft.tcpPorts}
+          error={touched.tcpPorts ? validation.tcpError : false}
+          onChange={event => updateTextField('tcpPorts', event.target.value)}
+          onBlur={() => blurTextField('tcpPorts')} /></Setting>}
+        {validation.udp && <Setting label="UDP-порты"><Input label="UDP-порты" value={draft.udpPorts}
+          error={touched.udpPorts ? validation.udpError : false}
+          onChange={event => updateTextField('udpPorts', event.target.value)}
+          onBlur={() => blurTextField('udpPorts')} /></Setting>}
       </div>}
-      {(tcp || udp) && <Setting label="Стандартные диапазоны"><Button icon={RotateCcw}
-        onClick={() => setDraft(value => ({ ...value, tcpPorts: defaultPorts, udpPorts: defaultPorts }))}>Восстановить порты</Button></Setting>}
+      {(validation.tcp || validation.udp) && <Setting label="Стандартные диапазоны"><Button icon={RotateCcw}
+        onClick={() => commitImmediate({ ...draft, tcpPorts: defaultPorts, udpPorts: defaultPorts })}>Восстановить порты</Button></Setting>}
     </Section>
     <Section title="YouTube WS" hint="Может улучшить загрузку видео и снизить скорость соединения.">
       <Setting label="Режим обработки YouTube" hint={compatible ? undefined : 'Текущая сборка не поддерживает YouTube WS.'}>
-        <Select label="Режим YouTube WS" value={draft.youtube} options={ws} disabled={!compatible} onChange={value => set('youtube', value)} />
+        <Select label="Режим YouTube WS" value={draft.youtube} options={ws} disabled={!compatible}
+          onChange={value => commitImmediate({ ...draft, youtube: value })} />
       </Setting>
       {!ctx.preview && compatible && <Setting label="Штатный режим">
-        <Button icon={RotateCcw} onClick={() => set('youtube', 'disorder')}>Восстановить режим</Button>
+        <Button icon={RotateCcw} onClick={() => commitImmediate({ ...draft, youtube: 'disorder' })}>Восстановить режим</Button>
       </Setting>}
     </Section>
     <Section title="Активные фейки" hint="Файлы Discord UDP и GameFilter UDP." collapsible>
       <Setting label="Discord UDP" hint={state.network.discordFake || undefined}>
         <Select label="Файл Discord UDP" value={draft.discordFake} options={fakeOptions('discord')}
-          disabled={!ctx.preview && !installed} onChange={value => set('discordFake', value)} />
+          disabled={!ctx.preview && !installed} onChange={value => commitImmediate({ ...draft, discordFake: value })} />
       </Setting>
       <Setting label="GameFilter UDP" hint={state.network.gameFake || undefined}>
         <Select label="Файл GameFilter UDP" value={draft.gameFake} options={fakeOptions('game')}
-          disabled={ctx.preview ? !advanced : !installed} onChange={value => set('gameFake', value)} />
+          disabled={ctx.preview ? !advanced : !installed} onChange={value => commitImmediate({ ...draft, gameFake: value })} />
       </Setting>
       <Setting label="Стандартные файлы"><Button icon={RotateCcw} disabled={!ctx.preview && !installed} onClick={() => {
-        if (ctx.preview) setDraft(value => ({
-          ...value, discordFake: networkDefaults.discordFake, gameFake: networkDefaults.gameFake,
-        }));
+        if (ctx.preview) commitImmediate({
+          ...draft, discordFake: networkDefaults.discordFake, gameFake: networkDefaults.gameFake,
+        });
         else confirm(ctx, 'Восстановить файлы Flowseal?', 'Текущие файлы Active Fakes будут заменены исходными.', 'Восстановить',
           () => void runNetworkMaintenance('restoreFakes'), true);
       }}>Восстановить файлы</Button></Setting>
@@ -176,8 +304,5 @@ export function Network() {
           onClick={edit(id)}>Редактировать</Button>
       </Setting>)}
     </Section>
-    <FormActions label="Сохранить настройки сети" dirty={dirty}
-      invalid={!!(state.operation || primaryError || secondaryError || dohError || dohSchemeError || tcpError || udpError)}
-      save={save} reset={reset} />
   </div>;
 }

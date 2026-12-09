@@ -6,7 +6,6 @@ import { ScrollArea } from './ScrollArea';
 
 export type Option = { value: string; label: string; disabled?: boolean; reason?: string };
 
-// Adapted from FrameFlow's src/app/ui/Controls.tsx (GPL-3.0).
 export function Select({ label, value, options, onChange, disabled, className = '' }: {
   label: string; value: string; options: Option[]; onChange: (value: string) => void; disabled?: boolean; className?: string;
 }) {
