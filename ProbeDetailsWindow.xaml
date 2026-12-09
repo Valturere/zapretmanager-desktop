@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:ZapretManager.Controls"
         Title="Подробности проверки"
+        Icon="Assets/zapret-manager.ico"
         Width="Auto"
         MinWidth="560"
         MaxWidth="760"

@@ -25,6 +25,6 @@ Start-Process -FilePath 'Release/UI-Preview/ZapretManager.UI.Preview.exe'
 
 В production приложение может владеть состоянием и операциями независимо от окна. WebView2 можно создавать при открытии окна, а при его закрытии освобождать контрол. Новый экземпляр получит актуальный снимок и подпишется на изменения через типизированный транспорт.
 
-## FrameFlow
+## Лицензия
 
-Поведение Select, ScrollArea и локальный виртуальный хост адаптированы из [FrameFlow](https://github.com/Valturere/FrameFlow), локальная ветка `local/nr-rc6-integration`, коммит `04efa1b`. Лицензия FrameFlow находится в `FrameFlow-LICENSE.txt`. Иконки интерфейса от [Lucide](https://lucide.dev/license).
+Проект распространяется под лицензией MIT (см. корневой файл `LICENSE`). Иконки интерфейса — [Lucide](https://lucide.dev/license).

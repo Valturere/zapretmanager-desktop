@@ -92,3 +92,55 @@
 ## Вывод о прямом обновлении v1.1.0 → v2.0.0
 
 Прямой выпуск `v2.0.0` поверх `v1.1.0` через штатную кнопку «Обновить» **технически работоспособен** (подтверждено Матрицей 1 для всех трёх режимов: служба `Running`, служба `Stopped` благодаря `ShouldStartServiceOnLegacyInstall`, и ручной режим `winws`), однако в уже выпущенном `v1.1.0` остаются неустранимые ограничения его старого скрипта обновления (нет проверки SHA-256 до перемещения, слепое удаление `.old` через 2 сек без readiness ack, ветка `catch` не затирает битый `$TargetPath`). Для минимального риска массового обновления предпочтительнее промежуточный релиз `v1.1.1` с новым транзакционным updater, либо публикация `v2.0.0` напрямую с явным предупреждением о наличии WebView2 Runtime и проверкой на `v2.0.0-rc.1`.
+
+
+---
+
+## Этап RC.3 (завершён)
+
+- **Версия сборки**: `2.0.0-rc.3`
+- **Путь сборки**: `Release\RC-2.0.0-rc.3\ZapretManager.exe`
+- **Размер**: `76,644,844` байт (`73.09 MB`, Single-File Self-Contained win-x64, сжатие включено)
+- **SHA-256**: `A1527F28496FB2FFE6336E0FEBC917008BCDF13E49EC66557ECE4D238AD2A59F`
+
+### Сохранённые точки восстановления (SHA-256 без изменений)
+- `Release\RC-2.0.0-rc.1\ZapretManager.exe`: `948B86AB16C04E39F3EA18E9077AFCA1442CF395ED6D218B889094F933447E71`
+- `Release\RC-2.0.0-rc.2\ZapretManager.exe`: `AF6DD971087683764ABCCBA1E4131B8057843F8BC81EBB1677385EB37A172E82`
+
+### Выполненные доработки RC.3
+1. **Аварийное восстановление Flowseal (разделы 4–5)**:
+   - В `Models/UpdateStateSnapshots.cs`, `Services/UpdateService.cs`, `Services/ComponentStateService.cs` добавлены write-ahead шаги `PendingStep` (`FlowsealTransactionStep`), маркеры ролей `.zapret-manager\tx-marker.json` (`source` / `target` / `prior-previous`) для переустановки той же версии, маркер завершения межтомного копирования `.zapretmanager-copy-complete`, исправлен порядок ротации при откате (`restore runtime` до переноса `swap-current -> previous`), обеспечена строгая идемпотентность `RestoreZapretRuntimeAsync`.
+   - Исправлен выявленный реальным тестом службы Windows deadlock в `UpdateService.RecoverIncompleteTransaction`: при наличии `transaction.json` восстановление выполняется на thread pool (`Task.Run(...)`) без захвата WPF `DispatcherSynchronizationContext`.
+2. **Лицензия MIT, `THIRD-PARTY-NOTICES.md`, окно лицензий и `README.md` (разделы 6–9)**:
+   - Добавлен корневой `LICENSE` (MIT, `Copyright (c) 2026 Valturere`), удалён `Preview/FrameFlow-LICENSE.txt` и все упоминания FrameFlow/GPL-3.0 из UI, метаданных и уведомлений; переработан `THIRD-PARTY-NOTICES.md`.
+   - Создан безопасный чистый React-парсер Markdown (`Preview/web/src/ui/MarkdownView.tsx`, без `dangerouslySetInnerHTML`, только allowlist `openLink`), переработано окно «Лицензии и уведомления» с двумя вкладками («Лицензия MIT», «Сторонние компоненты»), кнопка сокращена до «Лицензии».
+   - Обновлён `README.md` с актуальными санитизированными скриншотами в `Assets/README/` (исключены из ресурсов сборки в `ZapretManager.csproj`).
+3. **Устойчивое состояние обновлений, автопроверка после загрузки Windows, оранжевая точка и автосохранение (разделы 10–16)**:
+   - Создан `Services/UpdateStateCacheService.cs` (`%LOCALAPPDATA%\ZapretManager\update-state.json`): определение первого запуска после загрузки Windows через `BootId` + `TickCount64`, ограниченный backoff (`20s → 60s → 180s`, до 3 повторов), кэш по каналам (`ZapretStable`, `ZapretPreview`, `Telegram`, `Manager`).
+   - Устранена рассинхронизация обновлений между «Обзор», «Компоненты» и ReleasePicker: `LoadCatalogAsync` больше не перетирает глобальное состояние обновлений, добавлены `_zapretChannelEpoch`, single-flight `_updateCheckGate`, статус `incompatible` и `isStale`.
+   - Добавлена оранжевая точка (`.nav-alert.nav-update-dot`) в боковом меню на «Компоненты».
+   - Удалена нижняя панель `Сохранить / Отмена` на `Настройки`, `Сеть`, `Telegram`: реализованы мгновенное попольное автосохранение (`Settings`, `GeneralSettingsPatch`, `_settingsGate`) и групповое автосохранение (`useAutosaveCoordinator`, `650 ms` debounce + blur + валидация после взаимодействия).
+4. **Диагностика без ложных зелёных результатов и оптимизация памяти (разделы 17, 25)**:
+   - В `Services/DiagnosticsService.cs` введён `ServiceEnumerationResult` (`Success | Partial | AccessDenied | Failed`) и обновлены оценки Killer, Intel Connectivity, Check Point, SmartByte, конфликтующих служб, WinDivert, VPN, TCP timestamps и Adguard.
+   - В `Services/IpSetService.cs` чтение `ipset-all.txt` переведено с `File.ReadAllLines` на потоковое `File.ReadLines` (чтение до 2 непустых строк). В `DesktopSession.Snapshot()` закэшированы backup-установка и метаданные TG WS Proxy; в `DesktopWindow.xaml.cs` добавлена отмена `_browserInitCts`, отписка всех обработчиков WebView2 и остановка `_releaseTimer`.
+5. **Встроенный редактор больших списков и плавающий поиск `Ctrl+F` (разделы 18–24)**:
+   - Создан `Services/ListValidator.cs` (строгий `IsStrictIpAddress`, номера строк, сохранение комментариев и sentinel-записей для пустых пользовательских списков Flowseal).
+   - В `Desktop/DesktopSession.Network.cs` реализован chunked-протокол (`128 КиБ` блоки, предел встроенного редактора `8 МиБ`, ревизия `SHA-256`, «Открыть в Блокноте», защита при активной транзакции IPSet/проверке).
+   - Созданы `Preview/web/src/ui/VirtualListEditor.tsx`, `EditorFindBar.tsx`, переписан `list-editor.tsx`. В `DesktopWindow.xaml.cs` и `PreviewWindow.xaml.cs` добавлена переадресация `Ctrl+F` / `Ctrl+S` из `WebView2.PreviewKeyDown` через `Dispatcher.BeginInvoke` (`{ type: "shortcut" }`) с подавлением нативных браузерных шорткатов (`F3/F5/F7/F12`, `Ctrl+R/P/G/H/J/D/U/O/N/T/W`).
+6. **Единая иконка бренда и нативный заголовок окна (дополнения 32–33)**:
+   - Сгенерирована 9-размерная `Assets/zapret-manager.ico` (`16, 20, 24, 32, 40, 48, 64, 128, 256`; `#F3F2EE` скруглённый квадрат + `#18191B` контурная молния Lucide `Zap`), добавлена `Icon="Assets/zapret-manager.ico"` ко всем 13 WPF-окнам, загружается DPI-точная иконка в трей (`LoadTrayIcon()`), убрана старая цветная рамка в `MainWindow.xaml`.
+   - Убран бренд-блок из левой панели React; добавлен лаконичный текст `ZapretManager` в левой части нативного `TitleBar` (`35px`) в `DesktopWindow.xaml` и `PreviewWindow.xaml`.
+
+### Результаты проверок RC.3
+- **Автотесты C#**: `120 / 120` пройдено (`0` ошибок, включая 26 новых тестов в `Tests/Rc3RemediationTests.cs`).
+- **Реальная служба Windows (`zapret`)**: проверено восстановление после смоделированного сбоя на фазе `PreviousRotated` + `PendingStep = MovingActiveToBackup` (папка и служба восстановлены в `Running`, повторный запуск идемпотентен с тем же `PID = 29912`, тестовая служба и папка полностью удалены).
+- **8-шаговый замер памяти и выгрузки WebView2 (на копии реального `ipset-all.txt` 543,905 байт / 33,336 строк)**:
+  - Шаг 1 (`--start-hidden`): `ZM Private 129.66 MiB`, `ZM WS 252.08 MiB`, `WebView2: 0` (`0 MiB`).
+  - Шаг 2 (первое открытие): `ZM Private 186.55 MiB`, `ZM WS 321.03 MiB`, `WebView2: 6` (`323.74 MiB WS`).
+  - Шаг 3 (обход всех 7 страниц): `ZM Private 194.32 MiB`, `ZM WS 261.07 MiB`, `WebView2: 6` (`386.24 MiB WS`).
+  - Шаг 4 (после открытия и закрытия редактора `531.2 KiB` IPSet + `Ctrl+F` + Блокнот): `ZM Private 190.56 MiB`, `ZM WS 325.98 MiB`, `WebView2: 6` (`528.52 MiB WS`).
+  - Шаг 5 (после диагностики, 16 проверок): `ZM Private 195.91 MiB`, `ZM WS 334.23 MiB`, `WebView2: 6` (`508.60 MiB WS`).
+  - Шаг 6 (закрытие в трей #1): `ZM Private 203.18 MiB`, `ZM WS 335.99 MiB`, `WebView2: 0` (`0 MiB`).
+  - Шаг 7 (повторное открытие из трея): **`977 мс`**, `ZM Private 210.25 MiB`, `ZM WS 343.51 MiB`, `WebView2: 6` (`331.44 MiB WS`).
+  - Шаг 8 (закрытие в трей #2): `ZM Private 203.34 MiB`, `ZM WS 334.44 MiB`, `WebView2: 0` (`0 MiB`).
+- **Интерактивная проверка на рабочем столе Windows**: подтверждены заголовок, меню без бренд-блока, оранжевая точка на «Компоненты», синхронизация обновлений (`Zapret 1.10.4 → 2.0.0`, `TG WS Proxy 1.11.4.0 → 1.12.0`), автосохранение без нижней панели, форматированное окно лицензий MIT/Сторонние компоненты, `531.2 KiB` редактор IPSet с `Ctrl+F` (`3/972`), Блокнот + баннер внешнего изменения, диагностика (`BFE` пройден), светлая тема и компактное окно `940×760`.

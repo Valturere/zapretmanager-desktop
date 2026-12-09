@@ -13,7 +13,6 @@
       <Link>ui\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <None Update="FrameFlow-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <Resource Include="..\Assets\zapret-manager.ico" Link="preview.ico" />
   </ItemGroup>
   <Target Name="BuildPreviewFrontend" BeforeTargets="PrepareForBuild">

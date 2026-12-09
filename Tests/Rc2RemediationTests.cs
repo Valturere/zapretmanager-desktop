@@ -656,9 +656,16 @@ public sealed class Rc2RemediationTests : IDisposable
     [Fact]
     public void BackendComponentComparisonReportsErrorAndUncheckedStatesAccurately()
     {
-        var err = DesktopSession.EvaluateComponentComparison(true, "1.11.4.0", "1.12.0", true, "GitHub 403");
-        Assert.False(err.UpdateAvailable);
-        Assert.Equal("error", err.Status);
+        var errWithoutCache = DesktopSession.EvaluateComponentComparison(true, "1.11.4.0", null, true, "GitHub 403");
+        Assert.False(errWithoutCache.UpdateAvailable);
+        Assert.Equal("error", errWithoutCache.Status);
+        Assert.True(errWithoutCache.IsStale);
+
+        var errWithCachedUpdate = DesktopSession.EvaluateComponentComparison(true, "1.11.4.0", "1.12.0", true, "GitHub 403");
+        Assert.True(errWithCachedUpdate.UpdateAvailable);
+        Assert.Equal("update-available", errWithCachedUpdate.Status);
+        Assert.Equal("GitHub 403", errWithCachedUpdate.Error);
+        Assert.True(errWithCachedUpdate.IsStale);
 
         var uncheckedState = DesktopSession.EvaluateComponentComparison(true, "1.11.4.0", null, true, null);
         Assert.False(uncheckedState.UpdateAvailable);
@@ -670,12 +677,12 @@ public sealed class Rc2RemediationTests : IDisposable
     // =========================================================================
 
     [Fact]
-    public void EmbeddedOfflineLicensesContainRequiredNoticesAndGpl3()
+    public void EmbeddedOfflineLicensesContainRequiredNoticesAndMit()
     {
         var json = JsonSerializer.Serialize(DesktopSession.ReadEmbeddedLicenses(), DesktopSession.Json);
         using var doc = JsonDocument.Parse(json);
         var notices = doc.RootElement.GetProperty("notices").GetString() ?? "";
-        var gpl3 = doc.RootElement.GetProperty("gpl3").GetString() ?? "";
+        var mit = doc.RootElement.GetProperty("mit").GetString() ?? "";
 
         Assert.Contains("ZapretManager — независимый проект", notices);
         Assert.Contains("Flowseal/zapret-discord-youtube", notices);
@@ -684,11 +691,12 @@ public sealed class Rc2RemediationTests : IDisposable
         Assert.Contains("bol-van/zapret2", notices);
         Assert.Contains("basil00/WinDivert", notices);
         Assert.Contains("hyperion-cs/dpi-checkers", notices);
-        Assert.Contains("FrameFlow", notices);
+        Assert.DoesNotContain("FrameFlow", notices);
         Assert.Contains("WebView2", notices);
         Assert.Contains("React", notices);
         Assert.Contains("Lucide", notices);
-        Assert.Contains("GNU GENERAL PUBLIC LICENSE", gpl3);
+        Assert.Contains("MIT License", mit);
+        Assert.Contains("Valturere", mit);
     }
 
     [Fact]

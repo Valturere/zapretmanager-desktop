@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:ZapretManager.Controls"
         Title="DPI TCP 16-20"
+        Icon="Assets/zapret-manager.ico"
         Width="1120"
         Height="820"
         MinWidth="980"

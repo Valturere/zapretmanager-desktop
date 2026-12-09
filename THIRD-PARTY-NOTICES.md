@@ -1,33 +1,23 @@
-# Сторонние проекты, лицензии и авторские уведомления (THIRD-PARTY-NOTICES)
+# Сторонние компоненты, лицензии и авторские уведомления
 
 **ZapretManager — независимый проект и не является официальной частью Flowseal или Zapret.**
 
-Настоящий документ описывает фактические лицензии:
-1. адаптированного исходного кода, включённого в ZapretManager;
-2. библиотек, включённых непосредственно в поставку `ZapretManager.exe`;
-3. внешних upstream-проектов, которые скачиваются отдельно из официальных источников и не встроены в `ZapretManager.exe`.
+Настоящий документ описывает:
+1. лицензию самого ZapretManager;
+2. библиотеки, включённые непосредственно в поставку `ZapretManager.exe`;
+3. внешние проекты, которые загружаются отдельно по запросу пользователя из официальных репозиториев.
 
 ---
 
-## Статус лицензирования ZapretManager
+## 1. Лицензия ZapretManager
 
-- В текущей ветке разработки корневой файл `LICENSE` ожидает окончательного утверждения владельцем проекта перед публикацией стабильного релиза `v2.0.0`.
-- В состав нового веб-интерфейса (`Preview/web/src/ui/Select.tsx`, `Preview/web/src/ui/ScrollArea.tsx`) включены адаптированные компоненты интерфейса **FrameFlow**, распространяемые по лицензии **GNU General Public License v3.0 (GPL-3.0)**. Полный текст GPL-3.0 встроен в `ZapretManager.exe` и доступен без подключения к интернету.
-- Все остальные включённые в сборку библиотеки (MIT, ISC, 3-clause BSD) совместимы с распространением объединённого произведения на условиях GNU GPL v3.0.
-
----
-
-## 1. Адаптированный исходный код в составе ZapretManager
-
-### FrameFlow UI Controls (`Select`, `ScrollArea`)
-- **Файлы**: `Preview/web/src/ui/Select.tsx`, `Preview/web/src/ui/ScrollArea.tsx`
-- **Источник**: адаптировано из `src/app/ui/Controls.tsx` проекта FrameFlow
-- **Лицензия**: **GNU General Public License v3.0 (GPL-3.0)**
-- **Полный текст**: встроен офлайн в приложении (вкладка «GNU GPL v3.0 (FrameFlow UI)» / `Preview/FrameFlow-LICENSE.txt`).
+- **Проект**: [Valturere/zapretmanager-desktop](https://github.com/Valturere/zapretmanager-desktop)
+- **Лицензия**: [MIT License](https://github.com/Valturere/zapretmanager-desktop/blob/main/LICENSE)
+- **Copyright**: `Copyright (c) 2026 Valturere`
 
 ---
 
-## 2. Библиотеки, включённые непосредственно в ZapretManager.exe
+## 2. Библиотеки, включённые в ZapretManager.exe
 
 ### React и React DOM (`19.2.7`)
 - **Лицензия**: MIT License
@@ -114,8 +104,9 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### .NET 10 Runtime и `System.ServiceProcess.ServiceController` (`10.0.5`)
-- **Лицензия**: MIT License
+### .NET 10 Self-Contained Windows Runtime и `System.ServiceProcess.ServiceController` (`10.0.5`)
+- **Пакеты**: `Microsoft.NETCore.App.Runtime.win-x64`, `Microsoft.WindowsDesktop.App.Runtime.win-x64`, `System.ServiceProcess.ServiceController`
+- **Лицензия**: MIT License (исходный код и runtime-пакеты .NET Foundation); распространение официальных бинарных сборок .NET для Windows также сопровождается условиями Microsoft .NET Library и уведомлениями о сторонних компонентах [THIRD-PARTY-NOTICES.TXT](https://github.com/dotnet/runtime/blob/main/THIRD-PARTY-NOTICES.TXT)
 - **Copyright**: `Copyright (c) .NET Foundation and Contributors`
 
 ```text
@@ -144,30 +135,30 @@ SOFTWARE.
 
 ---
 
-## 3. Внешние проекты (скачиваются отдельно из официального upstream)
+## 3. Внешние проекты (загружаются отдельно)
 
-Перечисленные ниже проекты **не встроены** в `ZapretManager.exe`. ZapretManager взаимодействует с ними как независимая оболочка управления, загружая релизы и данные по запросу пользователя из официальных репозиториев их авторов:
+Перечисленные ниже проекты **не встроены** в `ZapretManager.exe`. ZapretManager взаимодействует с ними как независимая оболочка управления и загружает их релизы или данные по запросу пользователя из официальных репозиториев:
 
-1. **Flowseal/zapret-discord-youtube** — управляемая сборка Zapret для Windows
+1. **Flowseal/zapret-discord-youtube** — сборка Zapret для Windows
    - Репозиторий: https://github.com/Flowseal/zapret-discord-youtube
-   - Лицензия (`LICENSE.txt`): **MIT License** (`Copyright (c) 2016-2026 bol-van`, `Copyright (c) 2024-2026 Flowseal`)
+   - Лицензия: **MIT License** (`Copyright (c) 2016-2026 bol-van`, `Copyright (c) 2024-2026 Flowseal`)
 
 2. **Flowseal/tg-ws-proxy** — Telegram Proxy (`TgWsProxy`)
    - Репозиторий: https://github.com/Flowseal/tg-ws-proxy
-   - Лицензия (`LICENSE`): **MIT License** (`Copyright (c) 2026 Flowseal`)
+   - Лицензия: **MIT License** (`Copyright (c) 2026 Flowseal`)
 
-3. **bol-van/zapret** — оригинальный проект Zapret (`winws`)
+3. **bol-van/zapret** — ядро первого поколения (`winws`)
    - Репозиторий: https://github.com/bol-van/zapret
-   - Лицензия (`docs/LICENSE.txt`): **MIT License** (`Copyright (c) 2016-2024 bol-van`)
+   - Лицензия: **MIT License** (`Copyright (c) 2016-2024 bol-van`)
 
 4. **bol-van/zapret2** — ядро второго поколения (`winws2` / Lua)
    - Репозиторий: https://github.com/bol-van/zapret2
-   - Лицензия (`docs/LICENSE.txt`): **MIT License** (`Copyright (c) 2016-2026 bol-van`)
+   - Лицензия: **MIT License** (`Copyright (c) 2016-2026 bol-van`)
 
 5. **basil00/WinDivert** — сетевой драйвер перехвата пакетов (входит в состав внешней сборки Flowseal/Zapret)
    - Репозиторий: https://github.com/basil00/WinDivert
-   - Лицензия (`LICENSE`): двойная лицензия **GNU LGPL v3.0** или **GNU GPL v2.0**
+   - Лицензия: двойная лицензия **GNU LGPL v3.0** или **GNU GPL v2.0**
 
 6. **hyperion-cs/dpi-checkers** — набор тестовых целей TCP 16–20 (`suite.v2.json`, загружается при проверке TCP 16–20)
    - Репозиторий: https://github.com/hyperion-cs/dpi-checkers
-   - Лицензия (`LICENSE`): **Apache License 2.0**
+   - Лицензия: **Apache License 2.0**
