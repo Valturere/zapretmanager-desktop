@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
@@ -28,7 +29,23 @@ internal enum WindowsServiceQueryState
 internal readonly record struct WindowsServiceQueryResult(
     WindowsServiceQueryState State,
     string? DisplayName = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    int? Win32ExitCode = null,
+    int? ServiceSpecificExitCode = null,
+    int? ServiceType = null);
+
+internal sealed record WinDivertDiagnosticInput(
+    bool HasInstallation,
+    string? InstallationBinPath,
+    bool RequiredInstallationFilesPresent,
+    string? MissingOrCorruptFileReason,
+    bool WinwsRunning,
+    string? ProcessQueryError,
+    WindowsServiceQueryResult ServiceQuery,
+    string? RegisteredImagePath,
+    int? ServiceStartValue,
+    int? ServiceTypeValue,
+    bool? RegisteredDriverFileExists);
 
 internal enum EnumerationOutcome
 {
@@ -201,7 +218,10 @@ public sealed class DiagnosticsService
 
     public async Task<bool> RemoveStaleWinDivertAsync(ZapretInstallation? installation, CancellationToken cancellationToken = default)
     {
-        if (!IsStoppedDriverOfInstallation(installation, "WinDivert")) return false;
+        if (IsAnyWinwsRunning()) return false;
+        var inspection = InspectWinDivert(installation, winwsRunning: false, processError: null);
+        var (_, hasStale) = EvaluateWinDivert(inspection);
+        if (!hasStale) return false;
         return await RunScMutationAsync("delete", "WinDivert", cancellationToken);
     }
 
@@ -601,16 +621,14 @@ public sealed class DiagnosticsService
     {
         try
         {
-            var hasSys = Directory.Exists(installation.BinPath) &&
-                         Directory.EnumerateFiles(installation.BinPath, "*.sys", SearchOption.TopDirectoryOnly).Any();
-
+            var (present, reason) = InspectInstallationWinDivertFiles(installation.BinPath);
             return new DiagnosticsCheckItem
             {
                 Title = "WinDivert драйвер",
-                Severity = hasSys ? DiagnosticsSeverity.Success : DiagnosticsSeverity.Error,
-                Message = hasSys
-                    ? "Файл драйвера WinDivert найден."
-                    : "Файл WinDivert64.sys не найден в папке bin."
+                Severity = present ? DiagnosticsSeverity.Success : DiagnosticsSeverity.Error,
+                Message = present
+                    ? "Обязательные файлы драйвера WinDivert найдены."
+                    : reason ?? "Обязательные файлы WinDivert не найдены в папке bin."
             };
         }
         catch (Exception ex)
@@ -622,6 +640,53 @@ public sealed class DiagnosticsService
                 Message = "Не удалось проверить файлы драйвера WinDivert в папке bin.",
                 Details = ex.Message
             };
+        }
+    }
+
+    internal static (bool Present, string? Reason) InspectInstallationWinDivertFiles(string? binPath)
+    {
+        if (string.IsNullOrWhiteSpace(binPath) || !Directory.Exists(binPath))
+        {
+            return (false, "Папка bin текущей сборки Zapret не найдена.");
+        }
+
+        var dllPath = Path.Combine(binPath, "WinDivert.dll");
+        if (!HasValidPeFile(dllPath))
+        {
+            return (false, File.Exists(dllPath)
+                ? "Файл WinDivert.dll в папке bin пуст или повреждён."
+                : "Файл WinDivert.dll не найден в папке bin.");
+        }
+
+        var sys64 = Path.Combine(binPath, "WinDivert64.sys");
+        var sys32 = Path.Combine(binPath, "WinDivert32.sys");
+        var hasSys64 = HasValidPeFile(sys64);
+        var hasSys32 = HasValidPeFile(sys32);
+        if (!hasSys64 && !hasSys32)
+        {
+            var existsBroken = File.Exists(sys64) || File.Exists(sys32);
+            return (false, existsBroken
+                ? "Файл драйвера WinDivert (.sys) в папке bin пуст или повреждён."
+                : "Файл WinDivert64.sys не найден в папке bin.");
+        }
+
+        return (true, null);
+    }
+
+    private static bool HasValidPeFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            var info = new FileInfo(path);
+            if (info.Length < 64) return false;
+            Span<byte> header = stackalloc byte[2];
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return stream.Read(header) == 2 && header[0] == (byte)'M' && header[1] == (byte)'Z';
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -954,75 +1019,351 @@ public sealed class DiagnosticsService
         }
     }
 
+    private static bool IsAnyWinwsRunning()
+    {
+        var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.FirstGenerationExecutable))
+            .Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.SecondGenerationExecutable)))
+            .ToArray();
+        var running = processes.Length > 0;
+        foreach (var process in processes)
+        {
+            process.Dispose();
+        }
+        return running;
+    }
+
     private static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) CheckStaleWinDivert(ZapretInstallation? installation)
     {
         var winwsRunning = false;
         string? processError = null;
         try
         {
-            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.FirstGenerationExecutable))
-                .Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.SecondGenerationExecutable)))
-                .ToArray();
-            winwsRunning = processes.Length > 0;
-            foreach (var process in processes)
-            {
-                process.Dispose();
-            }
+            winwsRunning = IsAnyWinwsRunning();
         }
         catch (Exception ex)
         {
             processError = ex.Message;
         }
 
-        var windivertQuery = QueryService("WinDivert");
-        var removable = processError is null && !winwsRunning && IsStoppedDriverOfInstallation(installation, "WinDivert");
-        return EvaluateStaleWinDivert(winwsRunning, processError, windivertQuery, removable);
+        var snapshot = InspectWinDivert(installation, winwsRunning, processError);
+        return EvaluateWinDivert(snapshot);
     }
 
+    private static WinDivertDiagnosticInput InspectWinDivert(
+        ZapretInstallation? installation,
+        bool winwsRunning,
+        string? processError)
+    {
+        var (filesPresent, filesReason) = installation is null
+            ? (true, null)
+            : InspectInstallationWinDivertFiles(installation.BinPath);
+
+        var serviceQuery = QueryService("WinDivert");
+        string? imagePath = null;
+        int? startValue = null;
+        int? typeValue = serviceQuery.ServiceType;
+        bool? driverFileExists = null;
+
+        if (serviceQuery.State is not (WindowsServiceQueryState.NotFound or WindowsServiceQueryState.AccessDenied or WindowsServiceQueryState.UnknownError))
+        {
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\WinDivert");
+                if (key is not null)
+                {
+                    imagePath = key.GetValue("ImagePath") as string;
+                    if (key.GetValue("Start") is int startInt) startValue = startInt;
+                    if (typeValue is null && key.GetValue("Type") is int typeInt) typeValue = typeInt;
+                }
+            }
+            catch
+            {
+                // Leave imagePath null so EvaluateWinDivert treats ownership as indeterminate Warning.
+            }
+
+            if (TryNormalizeWinDivertPath(imagePath, out var canonical))
+            {
+                driverFileExists = File.Exists(canonical);
+            }
+        }
+
+        return new WinDivertDiagnosticInput(
+            HasInstallation: installation is not null,
+            InstallationBinPath: installation?.BinPath,
+            RequiredInstallationFilesPresent: filesPresent,
+            MissingOrCorruptFileReason: filesReason,
+            WinwsRunning: winwsRunning,
+            ProcessQueryError: processError,
+            ServiceQuery: serviceQuery,
+            RegisteredImagePath: imagePath,
+            ServiceStartValue: startValue,
+            ServiceTypeValue: typeValue,
+            RegisteredDriverFileExists: driverFileExists);
+    }
+
+    // Legacy compatibility wrapper preserved for existing RC.3 tests.
     internal static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) EvaluateStaleWinDivert(
         bool winwsRunning,
         string? processError,
         WindowsServiceQueryResult windivertQuery,
         bool removable)
     {
-        if (processError is not null ||
-            windivertQuery.State is WindowsServiceQueryState.AccessDenied or WindowsServiceQueryState.UnknownError)
+        var input = new WinDivertDiagnosticInput(
+            HasInstallation: false,
+            InstallationBinPath: null,
+            RequiredInstallationFilesPresent: true,
+            MissingOrCorruptFileReason: null,
+            WinwsRunning: winwsRunning,
+            ProcessQueryError: processError,
+            ServiceQuery: windivertQuery,
+            RegisteredImagePath: null,
+            ServiceStartValue: null,
+            ServiceTypeValue: 1,
+            RegisteredDriverFileExists: null);
+        return EvaluateWinDivert(input);
+    }
+
+    internal static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) EvaluateWinDivert(WinDivertDiagnosticInput input)
+    {
+        if (input.ProcessQueryError is not null ||
+            input.ServiceQuery.State is WindowsServiceQueryState.AccessDenied or WindowsServiceQueryState.UnknownError)
         {
             return (new DiagnosticsCheckItem
             {
                 Title = "WinDivert",
                 Severity = DiagnosticsSeverity.Warning,
-                Message = windivertQuery.State == WindowsServiceQueryState.AccessDenied
+                Message = input.ServiceQuery.State == WindowsServiceQueryState.AccessDenied
                     ? "Недостаточно прав для проверки состояния драйвера WinDivert."
                     : "Не удалось достоверно проверить состояние драйвера WinDivert.",
-                Details = processError ?? windivertQuery.ErrorMessage
+                Details = input.ProcessQueryError ?? input.ServiceQuery.ErrorMessage
             }, false);
         }
 
-        var stale = !winwsRunning &&
-                    windivertQuery.State is WindowsServiceQueryState.Running or WindowsServiceQueryState.StopPending;
+        if (input.HasInstallation && !input.RequiredInstallationFilesPresent)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Error,
+                Message = input.MissingOrCorruptFileReason ?? "Отсутствуют или повреждены обязательные файлы драйвера WinDivert в текущей сборке Zapret."
+            }, false);
+        }
+
+        if (input.ServiceQuery.State == WindowsServiceQueryState.NotFound)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Success,
+                Message = input.HasInstallation
+                    ? "Драйвер WinDivert не зарегистрирован в SCM; обязательные файлы текущей сборки присутствуют. Признаков конфликта не обнаружено."
+                    : "Драйвер WinDivert не зарегистрирован в системе. Признаков конфликта не обнаружено."
+            }, false);
+        }
+
+        var hasValidPath = TryNormalizeWinDivertPath(input.RegisteredImagePath, out var canonicalDriverPath);
+        if (!hasValidPath)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Драйвер WinDivert зарегистрирован в системе, но его путь и принадлежность не определены.",
+                Details = string.IsNullOrWhiteSpace(input.RegisteredImagePath)
+                    ? "Параметр ImagePath службы WinDivert отсутствует или недоступен."
+                    : $"Не удалось разобрать ImagePath: {input.RegisteredImagePath}"
+            }, false);
+        }
+
+        var belongsToCurrent = input.HasInstallation &&
+                               !string.IsNullOrWhiteSpace(input.InstallationBinPath) &&
+                               IsDriverPathInInstallationBin(canonicalDriverPath, input.InstallationBinPath);
+
+        // Windows SCM reports 0 (NO_ERROR), 1062 (ERROR_SERVICE_NOT_ACTIVE), or 1077 (ERROR_SERVICE_NEVER_STARTED) for healthy stopped services.
+        var confirmedLoadFailure = input.ServiceQuery.State == WindowsServiceQueryState.Stopped &&
+                                   input.ServiceQuery.Win32ExitCode is int exitCode &&
+                                   exitCode != 0 && exitCode != 1062 && exitCode != 1077;
+
+        if (confirmedLoadFailure)
+        {
+            var code = input.ServiceQuery.Win32ExitCode!.Value;
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = belongsToCurrent ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Warning,
+                Message = belongsToCurrent
+                    ? $"Не удалось загрузить или запустить драйвер WinDivert текущей сборки (код ошибки Windows: {code})."
+                    : $"Зарегистрированный драйвер WinDivert из другой папки завершился с кодом ошибки Windows {code}.",
+                Details = $"Зарегистрированный ImagePath: {canonicalDriverPath}"
+            }, false);
+        }
+
+        if (belongsToCurrent)
+        {
+            if (input.RegisteredDriverFileExists == false)
+            {
+                return (new DiagnosticsCheckItem
+                {
+                    Title = "WinDivert",
+                    Severity = DiagnosticsSeverity.Error,
+                    Message = "Зарегистрированный файл драйвера WinDivert текущей сборки отсутствует на диске.",
+                    Details = $"Ожидаемый путь: {canonicalDriverPath}"
+                }, false);
+            }
+
+            if (input.ServiceQuery.State == WindowsServiceQueryState.Running)
+            {
+                // WinDivert commonly remains loaded in kernel memory after winws/winws2 exits (including with StartMode=Disabled).
+                // When ImagePath matches the current Zapret installation and no error/conflict signals exist, this is healthy.
+                return (new DiagnosticsCheckItem
+                {
+                    Title = "WinDivert",
+                    Severity = DiagnosticsSeverity.Success,
+                    Message = "Драйвер WinDivert загружен из текущей сборки Zapret. Признаков конфликта не обнаружено."
+                }, false);
+            }
+
+            if (input.ServiceQuery.State == WindowsServiceQueryState.Stopped)
+            {
+                return (new DiagnosticsCheckItem
+                {
+                    Title = "WinDivert",
+                    Severity = DiagnosticsSeverity.Success,
+                    Message = "Драйвер WinDivert текущей сборки Zapret остановлен. Признаков конфликта не обнаружено."
+                }, false);
+            }
+
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = $"Драйвер WinDivert текущей сборки находится в переходном состоянии ({FormatServiceState(input.ServiceQuery)}).",
+                Details = $"Зарегистрированный ImagePath: {canonicalDriverPath}"
+            }, false);
+        }
+
+        // Driver does NOT belong to the currently selected installation.
+        // Only offer safe removal if it is a stopped, orphaned Zapret driver whose .sys file no longer exists on disk.
+        var isSafeOrphanedZapretDriver =
+            input.ServiceQuery.State == WindowsServiceQueryState.Stopped &&
+            !input.WinwsRunning &&
+            input.RegisteredDriverFileExists == false &&
+            IsWinDivertSysFileName(canonicalDriverPath) &&
+            LooksLikeZapretDriverPath(canonicalDriverPath);
+
+        if (isSafeOrphanedZapretDriver)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Обнаружена остаточная регистрация остановленного драйвера WinDivert от удалённой сборки Zapret.",
+                Details = $"Файл по зарегистрированному пути отсутствует: {canonicalDriverPath}."
+            }, true);
+        }
+
+        if (!input.HasInstallation)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Обнаружен зарегистрированный драйвер WinDivert, но сборка Zapret не выбрана — принадлежность не определена.",
+                Details = $"Зарегистрированный ImagePath: {canonicalDriverPath}."
+            }, false);
+        }
 
         return (new DiagnosticsCheckItem
         {
             Title = "WinDivert",
-            Severity = stale ? DiagnosticsSeverity.Warning : DiagnosticsSeverity.Success,
-            Message = stale
-                ? "Служба WinDivert активна без процесса Zapret. Проверьте, использует ли её другое приложение."
-                : removable ? "Остановленный драйвер относится к выбранной сборке Zapret." : "Конфликт WinDivert не обнаружен."
-        }, removable);
+            Severity = DiagnosticsSeverity.Warning,
+            Message = input.ServiceQuery.State == WindowsServiceQueryState.Running
+                ? "Обнаружен загруженный драйвер WinDivert, зарегистрированный из другой папки или сборки."
+                : "Обнаружен драйвер WinDivert, зарегистрированный из другой папки или сборки.",
+            Details = $"Зарегистрированный ImagePath: {canonicalDriverPath}. Отличие пути указывает на другую папку регистрации и само по себе не доказывает несовместимость драйвера; проверьте, не использует ли его другая сборка или программа."
+        }, false);
     }
 
-    private static bool IsStoppedDriverOfInstallation(ZapretInstallation? installation, string serviceName)
+    internal static bool TryNormalizeWinDivertPath(string? rawImagePath, out string canonicalFullPath)
     {
-        if (installation is null || QueryService(serviceName).State != WindowsServiceQueryState.Stopped) return false;
-        using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
-        if (key?.GetValue("ImagePath") is not string path) return false;
-        path = path.Trim().Trim('"');
-        if (path.StartsWith(@"\??\", StringComparison.Ordinal)) path = path[4..];
-        if (!Path.IsPathFullyQualified(path)) return false;
-        var file = Path.GetFileName(path);
-        return (file.Equals("WinDivert64.sys", StringComparison.OrdinalIgnoreCase) || file.Equals("WinDivert32.sys", StringComparison.OrdinalIgnoreCase)) &&
-            string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), installation.BinPath, StringComparison.OrdinalIgnoreCase);
+        canonicalFullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawImagePath)) return false;
+
+        var candidate = rawImagePath.Trim().Trim('"').Trim();
+        if (candidate.Length == 0) return false;
+
+        if (candidate.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            candidate = candidate[4..];
+        }
+        else if (candidate.StartsWith(@"\GLOBAL??\", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = candidate[10..];
+        }
+        else if (candidate.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase))
+        {
+            var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            candidate = Path.Combine(windowsDir, candidate[12..]);
+        }
+        else if (candidate.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase))
+        {
+            var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            candidate = Path.Combine(windowsDir, candidate);
+        }
+
+        if (!Path.IsPathFullyQualified(candidate))
+        {
+            return false;
+        }
+
+        try
+        {
+            canonicalFullPath = Path.GetFullPath(candidate);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsWinDivertSysFileName(string canonicalDriverPath)
+    {
+        var file = Path.GetFileName(canonicalDriverPath);
+        return file.Equals("WinDivert64.sys", StringComparison.OrdinalIgnoreCase) ||
+               file.Equals("WinDivert32.sys", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsDriverPathInInstallationBin(string canonicalDriverPath, string installationBinPath)
+    {
+        if (!IsWinDivertSysFileName(canonicalDriverPath) || string.IsNullOrWhiteSpace(installationBinPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var driverDir = Path.GetDirectoryName(Path.GetFullPath(canonicalDriverPath));
+            if (string.IsNullOrWhiteSpace(driverDir)) return false;
+
+            var normalizedDriverDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(driverDir));
+            var normalizedBinDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installationBinPath));
+            return string.Equals(normalizedDriverDir, normalizedBinDir, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool LooksLikeZapretDriverPath(string canonicalDriverPath)
+    {
+        var dir = Path.GetDirectoryName(canonicalDriverPath);
+        if (string.IsNullOrWhiteSpace(dir)) return false;
+        var parentName = Path.GetFileName(dir);
+        if (!string.Equals(parentName, "bin", StringComparison.OrdinalIgnoreCase)) return false;
+        var grandParent = Directory.GetParent(dir)?.FullName ?? dir;
+        return grandParent.Contains("zapret", StringComparison.OrdinalIgnoreCase);
     }
 
     private static (DiagnosticsCheckItem Item, IReadOnlyList<string> Services) CheckConflictingServices()
@@ -1262,6 +1603,23 @@ public sealed class DiagnosticsService
             string? displayName = null;
             try { displayName = controller.DisplayName; } catch { }
 
+            int? win32ExitCode = null;
+            int? serviceSpecificExitCode = null;
+            int? serviceType = null;
+            try
+            {
+                if (QueryServiceStatus(controller.ServiceHandle.DangerousGetHandle(), out var nativeStatus))
+                {
+                    win32ExitCode = unchecked((int)nativeStatus.dwWin32ExitCode);
+                    serviceSpecificExitCode = unchecked((int)nativeStatus.dwServiceSpecificExitCode);
+                    serviceType = unchecked((int)nativeStatus.dwServiceType);
+                }
+            }
+            catch
+            {
+                // Non-fatal: fall back to status without extended Win32 exit codes.
+            }
+
             var mapped = status switch
             {
                 ServiceControllerStatus.Running => WindowsServiceQueryState.Running,
@@ -1274,7 +1632,7 @@ public sealed class DiagnosticsService
                 _ => WindowsServiceQueryState.UnknownError
             };
 
-            return new WindowsServiceQueryResult(mapped, displayName);
+            return new WindowsServiceQueryResult(mapped, displayName, null, win32ExitCode, serviceSpecificExitCode, serviceType);
         }
         catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception win32)
         {
@@ -1293,6 +1651,22 @@ public sealed class DiagnosticsService
             return new WindowsServiceQueryResult(WindowsServiceQueryState.UnknownError, ErrorMessage: ex.Message);
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeServiceStatus
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatus(IntPtr hService, out NativeServiceStatus lpServiceStatus);
 
     private static WindowsServiceQueryResult MapWin32ServiceError(Win32Exception ex) => ex.NativeErrorCode switch
     {

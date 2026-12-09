@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent, ReactNode, Ref } from 'react';
+import { buildLineIndex, computeSearchMatches } from '../search-core';
+import type { SearchMatch } from '../search-core';
 import { EditorFindBar } from './EditorFindBar';
 
 const LINE_HEIGHT = 20;
@@ -8,73 +10,13 @@ const PAD_LEFT = 12;
 const FIND_SAFE_TOP_PX = 56;
 const LARGE_TEXT_THRESHOLD = 100_000;
 
-export interface SearchMatch {
-  start: number;
-  end: number;
-  line: number;
-  col: number;
-}
+export type { SearchMatch };
 
 export interface VirtualListEditorHandle {
   openOrToggleFind: () => void;
   closeFind: () => boolean;
   isFindOpen: () => boolean;
   focusEditor: () => void;
-}
-
-interface LineIndex {
-  starts: number[];
-  ends: number[];
-}
-
-function buildLineIndex(text: string): LineIndex {
-  const starts: number[] = [0];
-  const ends: number[] = [];
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) {
-      ends.push(i > 0 && text.charCodeAt(i - 1) === 13 ? i - 1 : i);
-      starts.push(i + 1);
-    }
-  }
-  ends.push(text.length);
-  return { starts, ends };
-}
-
-function findLineForOffset(starts: number[], offset: number): number {
-  let low = 0;
-  let high = starts.length - 1;
-  while (low <= high) {
-    const mid = (low + high) >>> 1;
-    if (starts[mid] <= offset) {
-      if (mid + 1 >= starts.length || starts[mid + 1] > offset) return mid;
-      low = mid + 1;
-    } else {
-      high = mid - 1;
-    }
-  }
-  return 0;
-}
-
-function computeMatches(text: string, lowerText: string, query: string, lineIndex: LineIndex): SearchMatch[] {
-  if (!query) return [];
-  const needle = query.toLocaleLowerCase();
-  if (!needle) return [];
-  const matches: SearchMatch[] = [];
-  let pos = 0;
-  const maxMatches = 100_000;
-  while (pos <= lowerText.length - needle.length && matches.length < maxMatches) {
-    const found = lowerText.indexOf(needle, pos);
-    if (found < 0) break;
-    const line = findLineForOffset(lineIndex.starts, found);
-    matches.push({
-      start: found,
-      end: found + needle.length,
-      line,
-      col: found - lineIndex.starts[line],
-    });
-    pos = found + Math.max(1, needle.length);
-  }
-  return matches;
 }
 
 export function VirtualListEditor({
@@ -138,10 +80,13 @@ export function VirtualListEditor({
   // Only index lines & lowercase when search is active (0 overhead when search is closed!).
   const lineIndex = useMemo(() => (findOpen && effectiveQuery ? buildLineIndex(value) : null), [findOpen, effectiveQuery, value]);
   const lowerText = useMemo(() => (findOpen && effectiveQuery ? value.toLocaleLowerCase() : ''), [findOpen, effectiveQuery, value]);
-  const matches = useMemo(
-    () => (findOpen && effectiveQuery && lineIndex ? computeMatches(value, lowerText, effectiveQuery, lineIndex) : []),
-    [findOpen, effectiveQuery, value, lowerText, lineIndex],
+  const searchResult = useMemo(
+    () => (findOpen && effectiveQuery && lineIndex
+      ? computeSearchMatches(lowerText, effectiveQuery, lineIndex)
+      : { matches: [], capped: false }),
+    [findOpen, effectiveQuery, lowerText, lineIndex],
   );
+  const { matches, capped } = searchResult;
 
   const scrollToMatch = useCallback((match: SearchMatch) => {
     const ta = textareaRef.current;
@@ -396,6 +341,7 @@ export function VirtualListEditor({
       query={rawQuery}
       activeIndex={activeIndex}
       totalMatches={matches.length}
+      capped={capped}
       onQueryChange={setRawQuery}
       onPrev={goPrev}
       onNext={goNext}

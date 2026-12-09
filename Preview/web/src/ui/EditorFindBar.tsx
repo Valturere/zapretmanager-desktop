@@ -1,12 +1,14 @@
 import { ArrowDown, ArrowUp, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
+import { formatFindCounter } from '../search-core';
 
 export interface EditorFindBarProps {
   open: boolean;
   query: string;
   activeIndex: number;
   totalMatches: number;
+  capped?: boolean;
   onQueryChange: (value: string) => void;
   onPrev: () => void;
   onNext: () => void;
@@ -19,6 +21,7 @@ export function EditorFindBar({
   query,
   activeIndex,
   totalMatches,
+  capped = false,
   onQueryChange,
   onPrev,
   onNext,
@@ -38,8 +41,11 @@ export function EditorFindBar({
   if (!open) return null;
 
   const hasQuery = query.length > 0;
-  const counterText = !hasQuery ? '' : totalMatches > 0 ? `${activeIndex + 1}/${totalMatches}` : '0/0';
+  const counterText = !hasQuery ? '' : formatFindCounter(activeIndex, totalMatches, capped);
   const noMatches = hasQuery && totalMatches === 0;
+  const limitHint = capped
+    ? `Показаны первые ${totalMatches.toLocaleString('ru-RU')} совпадений — уточните запрос для полного поиска`
+    : undefined;
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key === 'Enter') {
@@ -68,7 +74,14 @@ export function EditorFindBar({
       onChange={event => onQueryChange(event.target.value)}
       onKeyDown={onKeyDown}
     />
-    {hasQuery && <span className="editor-find-count" data-empty={noMatches || undefined} aria-live="polite">
+    {hasQuery && <span
+      className="editor-find-count"
+      data-empty={noMatches || undefined}
+      data-capped={capped || undefined}
+      title={limitHint}
+      aria-label={limitHint ? `${counterText}. ${limitHint}` : counterText}
+      aria-live="polite"
+    >
       {counterText}
     </span>}
     <span className="editor-find-divider" aria-hidden />

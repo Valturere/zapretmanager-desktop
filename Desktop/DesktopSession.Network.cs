@@ -12,6 +12,7 @@ internal sealed partial class DesktopSession
 {
     internal const int MaxInlineEditorBytes = 8 * 1024 * 1024;
     internal const int ListChunkChars = 128 * 1024;
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly object _listSessionGate = new();
     private ListReadCache? _activeListRead;
     private ListSaveBuffer? _activeListSave;
@@ -157,6 +158,7 @@ internal sealed partial class DesktopSession
         ReadRuntime();
         var isRunning = _installation is not null && (_running > 0 || (OwnsService(_installation, _service) && _service.IsRunning));
         var restartNeeded = requiresKernelRestart && isRunning;
+        if (restartNeeded) _networkRestartRequired = true;
         Log(restartNeeded
             ? "Настройки сети сохранены. Для применения требуется перезапуск активного профиля."
             : "Настройки сети сохранены.");
@@ -272,7 +274,9 @@ internal sealed partial class DesktopSession
 
         ReadRuntime();
         var isRunning = _installation is not null && (_running > 0 || (OwnsService(_installation, _service) && _service.IsRunning));
-        return new { restartRequired = restartCandidate && isRunning };
+        var restartRequired = restartCandidate && isRunning;
+        if (restartRequired) _networkRestartRequired = true;
+        return new { restartRequired };
     }
 
     private void RefreshFakes()
@@ -296,7 +300,12 @@ internal sealed partial class DesktopSession
         if (!file.Exists) return "";
         if (file.Length > MaxInlineEditorBytes || StorageCleanupService.IsReparsePoint(file.FullName))
             throw new InvalidOperationException("Файл слишком велик для прямой загрузки. Откройте его через встроенный редактор или Блокнот.");
-        return File.ReadAllText(file.FullName, Encoding.UTF8);
+        var rawBytes = File.ReadAllBytes(file.FullName);
+        if (!TryDecodeStrictUtf8List(rawBytes, out var text, out _, out _, out var encodingLabel))
+        {
+            throw new InvalidOperationException($"Кодировка файла ({encodingLabel}) не поддерживается встроенным редактором. Откройте файл в Блокноте.");
+        }
+        return text;
     }
 
     internal object OpenEditableList(string id)
@@ -356,12 +365,26 @@ internal sealed partial class DesktopSession
         }
 
         var rawBytes = File.ReadAllBytes(file.FullName);
+        if (!TryDecodeStrictUtf8List(rawBytes, out var text, out var hasBom, out var lineEnding, out var encodingLabel))
+        {
+            return new
+            {
+                supported = false,
+                tooLarge = false,
+                unsupportedEncoding = true,
+                revision = "",
+                byteLength = rawBytes.LongLength,
+                encoding = encodingLabel,
+                lineEnding = "CRLF",
+                totalChars = 0,
+                chunk = "",
+                nextOffset = (int?)null,
+                maxBytes = MaxInlineEditorBytes,
+                message = $"Кодировка файла ({encodingLabel}) не поддерживается встроенным редактором. Чтобы избежать повреждения символов, откройте файл в Блокноте."
+            };
+        }
+
         var revision = ComputeRevisionHex(rawBytes);
-        var hasBom = rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF;
-        var text = hasBom
-            ? Encoding.UTF8.GetString(rawBytes, 3, rawBytes.Length - 3)
-            : Encoding.UTF8.GetString(rawBytes);
-        var lineEnding = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : (text.Contains('\n') ? "\n" : "\r\n");
 
         lock (_listSessionGate)
         {
@@ -375,9 +398,10 @@ internal sealed partial class DesktopSession
         {
             supported = true,
             tooLarge = false,
+            unsupportedEncoding = false,
             revision,
             byteLength = rawBytes.LongLength,
-            encoding = hasBom ? "UTF-8 с BOM" : "UTF-8",
+            encoding = encodingLabel,
             lineEnding = lineEnding == "\r\n" ? "CRLF" : "LF",
             totalChars = text.Length,
             chunk = text[..chunkLen],
@@ -583,11 +607,10 @@ internal sealed partial class DesktopSession
             }
 
             currentRevision = ComputeRevisionHex(diskBytes);
-            hasBom = diskBytes.Length >= 3 && diskBytes[0] == 0xEF && diskBytes[1] == 0xBB && diskBytes[2] == 0xBF;
-            currentText = hasBom
-                ? Encoding.UTF8.GetString(diskBytes, 3, diskBytes.Length - 3)
-                : Encoding.UTF8.GetString(diskBytes);
-            lineEnding = currentText.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : (currentText.Contains('\n') ? "\n" : "\r\n");
+            if (!TryDecodeStrictUtf8List(diskBytes, out currentText, out hasBom, out lineEnding, out var diskEncoding))
+            {
+                throw new InvalidOperationException($"Файл на диске имеет неподдерживаемую кодировку ({diskEncoding}). Чтобы избежать повреждения символов, редактируйте его в Блокноте.");
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(revision))
@@ -605,15 +628,16 @@ internal sealed partial class DesktopSession
             }
         }
 
-        var validation = ListValidator.Validate(id, value, lineEnding);
+        // Browser <textarea> normalizes CRLF to LF; restore the original file's line ending before validation and encoding.
+        var normalizedInput = NormalizeLineEndings(value, lineEnding);
+        var validation = ListValidator.Validate(id, normalizedInput, lineEnding);
         if (!validation.IsValid)
         {
             throw new ArgumentException(validation.ErrorMessage ?? "Недопустимое содержимое списка.");
         }
 
-        var finalText = validation.NormalizedTextToWrite ?? value;
-        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: hasBom);
-        var outBytes = utf8.GetBytes(finalText);
+        var finalText = NormalizeLineEndings(validation.NormalizedTextToWrite ?? normalizedInput, lineEnding);
+        var outBytes = EncodeUtf8Bytes(finalText, hasBom);
         if (outBytes.LongLength > MaxInlineEditorBytes)
         {
             throw new ArgumentException($"Размер списка превышает допустимый предел ({FormatByteSize(MaxInlineEditorBytes)}).");
@@ -631,12 +655,19 @@ internal sealed partial class DesktopSession
         ReadRuntime();
         var requiresRestart = id is "include" or "exclude" or "subnets" or "ipset" &&
             _installation is not null && (_running > 0 || (OwnsService(_installation, _service) && _service.IsRunning));
+        if (requiresRestart) _networkRestartRequired = true;
+        var uiNormalized = string.Equals(
+            NormalizeLineEndings(finalText, "\n"),
+            NormalizeLineEndings(value, "\n"),
+            StringComparison.Ordinal)
+            ? null
+            : finalText;
         return new
         {
             restartRequired = requiresRestart,
             revision = newRevision,
             byteLength = outBytes.LongLength,
-            normalizedValue = string.Equals(finalText, value, StringComparison.Ordinal) ? null : finalText
+            normalizedValue = uiNormalized
         };
     }
 
@@ -690,6 +721,84 @@ internal sealed partial class DesktopSession
         return fullPath;
     }
 
+    internal static bool TryDecodeStrictUtf8List(
+        byte[] rawBytes,
+        out string text,
+        out bool hasBom,
+        out string lineEnding,
+        out string encodingLabel)
+    {
+        text = string.Empty;
+        hasBom = false;
+        lineEnding = "\r\n";
+
+        if (rawBytes.Length >= 4 && rawBytes[0] == 0xFF && rawBytes[1] == 0xFE && rawBytes[2] == 0x00 && rawBytes[3] == 0x00)
+        {
+            encodingLabel = "UTF-32 LE";
+            return false;
+        }
+        if (rawBytes.Length >= 4 && rawBytes[0] == 0x00 && rawBytes[1] == 0x00 && rawBytes[2] == 0xFE && rawBytes[3] == 0xFF)
+        {
+            encodingLabel = "UTF-32 BE";
+            return false;
+        }
+        if (rawBytes.Length >= 2 && rawBytes[0] == 0xFF && rawBytes[1] == 0xFE)
+        {
+            encodingLabel = "UTF-16 LE";
+            return false;
+        }
+        if (rawBytes.Length >= 2 && rawBytes[0] == 0xFE && rawBytes[1] == 0xFF)
+        {
+            encodingLabel = "UTF-16 BE";
+            return false;
+        }
+
+        hasBom = rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF;
+        var offset = hasBom ? 3 : 0;
+        try
+        {
+            text = StrictUtf8.GetString(rawBytes, offset, rawBytes.Length - offset);
+        }
+        catch (DecoderFallbackException)
+        {
+            encodingLabel = "не UTF-8 (например, Windows-1251)";
+            return false;
+        }
+
+        if (text.Contains('\0'))
+        {
+            encodingLabel = "двоичный файл или UTF-16 без BOM";
+            return false;
+        }
+
+        lineEnding = text.Contains("\r\n", StringComparison.Ordinal)
+            ? "\r\n"
+            : (text.Contains('\n') ? "\n" : "\r\n");
+        encodingLabel = hasBom ? "UTF-8 с BOM" : "UTF-8";
+        return true;
+    }
+
+    internal static string NormalizeLineEndings(string input, string targetLineEnding)
+    {
+        var lfOnly = input.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        return targetLineEnding == "\r\n"
+            ? lfOnly.Replace("\n", "\r\n", StringComparison.Ordinal)
+            : lfOnly;
+    }
+
+    internal static byte[] EncodeUtf8Bytes(string text, bool emitBom)
+    {
+        var body = StrictUtf8.GetBytes(text);
+        if (!emitBom) return body;
+
+        var result = new byte[3 + body.Length];
+        result[0] = 0xEF;
+        result[1] = 0xBB;
+        result[2] = 0xBF;
+        Buffer.BlockCopy(body, 0, result, 3, body.Length);
+        return result;
+    }
+
     private static string ComputeRevisionHex(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes));
 
@@ -698,9 +807,14 @@ internal sealed partial class DesktopSession
         try
         {
             using var stream = File.OpenRead(path);
-            Span<byte> header = stackalloc byte[3];
+            Span<byte> header = stackalloc byte[4];
             var read = stream.Read(header);
-            return read >= 3 && header[0] == 0xEF && header[1] == 0xBB && header[2] == 0xBF ? "UTF-8 с BOM" : "UTF-8";
+            if (read >= 4 && header[0] == 0xFF && header[1] == 0xFE && header[2] == 0x00 && header[3] == 0x00) return "UTF-32 LE";
+            if (read >= 4 && header[0] == 0x00 && header[1] == 0x00 && header[2] == 0xFE && header[3] == 0xFF) return "UTF-32 BE";
+            if (read >= 3 && header[0] == 0xEF && header[1] == 0xBB && header[2] == 0xBF) return "UTF-8 с BOM";
+            if (read >= 2 && header[0] == 0xFF && header[1] == 0xFE) return "UTF-16 LE";
+            if (read >= 2 && header[0] == 0xFE && header[1] == 0xFF) return "UTF-16 BE";
+            return "UTF-8";
         }
         catch
         {

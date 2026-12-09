@@ -221,7 +221,7 @@ function ListEditor({
     };
   }, []);
 
-  return <div className="list-editor-root">
+  return <div className="list-editor-root" data-unsaved={dirty ? 'true' : undefined}>
     <div className="editor-body" data-expanded={expanded || undefined}>
       {externalChanged && <Callout tone="warn">
         <strong>Файл был изменён вне редактора</strong>
@@ -307,10 +307,17 @@ export async function editList(workspace: Workspace, id: ListId) {
   if (!opened.supported || opened.tooLarge) {
     workspace.dialog({
       title: listNames[id],
-      description: opened.message || 'Файл превышает безопасный размер для встроенного редактора.',
+      description: opened.message || (opened.unsupportedEncoding
+        ? 'Кодировка файла не поддерживается встроенным редактором.'
+        : 'Файл превышает безопасный размер для встроенного редактора.'),
       body: close => <>
         <div className="dialog-content">
-          <p>Размер файла: <strong>{formatBytes(opened.byteLength)}</strong> ({opened.encoding}). Вы можете отредактировать его в системном Блокноте.</p>
+          <p>
+            Размер файла: <strong>{formatBytes(opened.byteLength)}</strong> ({opened.encoding}).
+            {opened.unsupportedEncoding
+              ? ' Чтобы избежать повреждения символов, отредактируйте файл в системном Блокноте.'
+              : ' Вы можете отредактировать его в системном Блокноте.'}
+          </p>
         </div>
         <footer className="dialog-actions">
           <Button onClick={close}>Закрыть</Button>
