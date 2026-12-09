@@ -103,7 +103,58 @@ public sealed record ManagerUpdateTransaction(
     bool ServiceBelongsToTargetExecutable,
     bool ServiceWasRunning,
     string ServiceName,
-    DateTimeOffset CreatedAtUtc);
+    DateTimeOffset CreatedAtUtc,
+    string Phase = "Prepared",
+    DateTimeOffset? UpdatedAtUtc = null);
+
+public static class FlowsealTransactionPhase
+{
+    public const string Prepared = "Prepared";
+    public const string StoppingRuntime = "StoppingRuntime";
+    public const string RuntimeStopped = "RuntimeStopped";
+    public const string PreviousRotated = "PreviousRotated";
+    public const string ActiveMovedToBackup = "ActiveMovedToBackup";
+    public const string NewInstalled = "NewInstalled";
+    public const string RestoringRuntime = "RestoringRuntime";
+    public const string RuntimeRestored = "RuntimeRestored";
+}
+
+public sealed record FlowsealTransactionJournal(
+    string TransactionId,
+    string InstallationId,
+    string Operation,
+    string Phase,
+    string ActiveRootPath,
+    string StorageDirectoryPath,
+    string SourceVersion,
+    string TargetVersion,
+    ZapretStateSnapshot? PriorState,
+    string? EffectiveReplacementProfile,
+    string? StagingPath,
+    string? SwapPath,
+    string? PreviousBackupPath,
+    string? RetainedPreviousPath,
+    bool HadPriorPreviousBackup,
+    int OwnerPid,
+    long OwnerStartTicks,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record FlowsealRecoveryResult(
+    bool HadTransaction,
+    bool Recovered,
+    bool IsBlocked,
+    string? Message,
+    string? Details = null,
+    string? RecoveredVersion = null,
+    string? RestoredPhase = null);
+
+public sealed record ManagerUpdateRecoveryReport(
+    bool HasBlockedTransaction,
+    bool FinalizedCommit,
+    string? NoticeMessage,
+    string? NoticeTone,
+    string? DiagnosticDetails = null);
 
 public sealed class MissingActiveProfileException(
     string missingProfileFileName,

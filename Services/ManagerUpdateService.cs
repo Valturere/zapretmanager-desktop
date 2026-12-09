@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -388,13 +389,31 @@ public sealed class ManagerUpdateService
         var updateDirectory = GetUpdateDirectory();
         Directory.CreateDirectory(updateDirectory);
 
-        var transactionId = Guid.NewGuid().ToString("N");
         var fullTarget = Path.GetFullPath(currentExecutablePath);
         var backupPath = fullTarget + ".old";
+
+        if (IsUpdaterMutexHeld(fullTarget))
+        {
+            throw new InvalidOperationException("Обновление ZapretManager уже выполняется. Дождитесь завершения текущего процесса.");
+        }
+
+        if (HasUnfinishedTransactionProtectingBackup(updateDirectory, fullTarget, backupPath))
+        {
+            throw new InvalidOperationException(
+                "Обнаружена незавершённая или аварийная транзакция обновления ZapretManager с сохранённой резервной копией (.old). " +
+                "Чтобы не перезаписать единственную резервную копию, сначала завершите восстановление.");
+        }
+
+        PortableExecutableValidator.ValidateWindowsExecutable(fullTarget, requireMatchingOsArchitecture: true);
+
+        var transactionId = Guid.NewGuid().ToString("N");
+        var mutexName = GetUpdaterMutexName(fullTarget);
         var logPath = Path.Combine(updateDirectory, "manager-update.log");
         var ackPath = Path.Combine(updateDirectory, $"ack-{transactionId}.json");
         var txPath = Path.Combine(updateDirectory, $"tx-{transactionId}.json");
         var scriptPath = Path.Combine(updateDirectory, $"apply-manager-update-{transactionId}.ps1");
+        var recoveryScriptPath = Path.Combine(updateDirectory, "recover-manager-update.ps1");
+        var recoveryCmdPath = Path.Combine(updateDirectory, "recover-manager-update.cmd");
 
         string? settingsBackupPath = null;
         var liveSettingsPath = Path.Combine(settingsDirectory, "settings.json");
@@ -409,6 +428,7 @@ public sealed class ManagerUpdateService
             !string.IsNullOrWhiteSpace(serviceSnapshot.ExecutablePath) &&
             string.Equals(Path.GetFullPath(serviceSnapshot.ExecutablePath), fullTarget, StringComparison.OrdinalIgnoreCase);
 
+        var now = DateTimeOffset.UtcNow;
         var transaction = new ManagerUpdateTransaction(
             TransactionId: transactionId,
             ExpectedVersion: NormalizeVersion(expectedVersion),
@@ -424,9 +444,23 @@ public sealed class ManagerUpdateService
             ServiceBelongsToTargetExecutable: serviceHostedByTarget,
             ServiceWasRunning: serviceHostedByTarget && serviceSnapshot.IsRunning,
             ServiceName: WindowsServiceManager.ServiceName,
-            CreatedAtUtc: DateTimeOffset.UtcNow);
+            CreatedAtUtc: now,
+            Phase: "Prepared",
+            UpdatedAtUtc: now);
 
         AtomicFile.Write(txPath, JsonSerializer.SerializeToUtf8Bytes(transaction, JsonOptions));
+
+        await File.WriteAllTextAsync(
+            recoveryScriptPath,
+            BuildRecoveryScriptContent(),
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: true),
+            cancellationToken);
+
+        await File.WriteAllTextAsync(
+            recoveryCmdPath,
+            BuildRecoveryLauncherCmdContent(),
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            cancellationToken);
 
         await File.WriteAllTextAsync(
             scriptPath,
@@ -455,7 +489,8 @@ public sealed class ManagerUpdateService
         argsBuilder.Append($"-ServiceWasRunningFlag {(transaction.ServiceWasRunning ? 1 : 0)} ");
         argsBuilder.Append($"-RestoreHiddenFlag {(restoreHiddenInTray ? 1 : 0)} ");
         argsBuilder.Append($"-IsolatedSettingsDir {QuoteArgument(isolatedSettingsDirectory ?? string.Empty)} ");
-        argsBuilder.Append($"-AckTimeoutSeconds {Math.Clamp(ackTimeoutSeconds, 5, 120)}");
+        argsBuilder.Append($"-AckTimeoutSeconds {Math.Clamp(ackTimeoutSeconds, 5, 120)} ");
+        argsBuilder.Append($"-MutexName {QuoteArgument(mutexName)}");
 
         var startInfo = new ProcessStartInfo
         {
@@ -647,6 +682,420 @@ public sealed class ManagerUpdateService
     private static string QuoteArgument(string argument)
         => $"\"{argument.Replace("\"", "\\\"", StringComparison.Ordinal)}\"";
 
+    internal static string GetUpdaterMutexName(string targetExecutablePath)
+    {
+        var normalized = Path.GetFullPath(targetExecutablePath).ToUpperInvariant();
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return @"Local\ZapretManager.SelfUpdate." + Convert.ToHexString(hash[..8]);
+    }
+
+    internal static bool IsUpdaterMutexHeld(string? targetExecutablePath)
+    {
+        if (string.IsNullOrWhiteSpace(targetExecutablePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var mutexName = GetUpdaterMutexName(targetExecutablePath);
+            if (!Mutex.TryOpenExisting(mutexName, out var existing))
+            {
+                return false;
+            }
+
+            using (existing)
+            {
+                try
+                {
+                    if (existing.WaitOne(0))
+                    {
+                        existing.ReleaseMutex();
+                        return false;
+                    }
+
+                    return true;
+                }
+                catch (AbandonedMutexException)
+                {
+                    try { existing.ReleaseMutex(); } catch { }
+                    return false;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool HasUnfinishedTransactionProtectingBackup(string updateDirectory, string fullTarget, string backupPath)
+    {
+        if (!Directory.Exists(updateDirectory))
+        {
+            return false;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(updateDirectory, "tx-*.json"))
+        {
+            var name = Path.GetFileName(file);
+            if (name.EndsWith(".committed.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".reported.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".recovered.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (name.EndsWith(".failed.json", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllBytes(file));
+                    var root = doc.RootElement;
+                    var backupPreserved = root.TryGetProperty("backupPreserved", out var bp) && bp.ValueKind == JsonValueKind.True;
+                    var usable = root.TryGetProperty("usableExeAvailable", out var ua) && ua.ValueKind == JsonValueKind.True;
+                    if ((backupPreserved || !usable) && File.Exists(backupPath))
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    if (File.Exists(backupPath)) return true;
+                }
+
+                continue;
+            }
+
+            // Plain uncommitted tx-<id>.json exists!
+            if (File.Exists(backupPath) || !File.Exists(fullTarget))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal ManagerUpdateRecoveryReport InspectInterruptedTransactions(
+        string? activeManagerExecutablePath,
+        string? activeTransactionId = null,
+        string? currentDisplayVersion = null)
+    {
+        var updateDirectory = GetUpdateDirectory();
+        if (string.IsNullOrWhiteSpace(activeManagerExecutablePath) ||
+            !Directory.Exists(updateDirectory) ||
+            StorageCleanupService.IsReparsePoint(updateDirectory))
+        {
+            return new ManagerUpdateRecoveryReport(false, false, null, null);
+        }
+
+        var fullTarget = Path.GetFullPath(activeManagerExecutablePath);
+        if (IsUpdaterMutexHeld(fullTarget))
+        {
+            return new ManagerUpdateRecoveryReport(false, false, null, null);
+        }
+
+        var finalizedCommit = false;
+        foreach (var txFile in Directory.EnumerateFiles(updateDirectory, "tx-*.json").ToArray())
+        {
+            var name = Path.GetFileName(txFile);
+            if (name.EndsWith(".committed.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".failed.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".reported.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".recovered.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(activeTransactionId) &&
+                name.Contains(activeTransactionId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ManagerUpdateTransaction? tx = null;
+            try
+            {
+                ReadOnlySpan<byte> bytes = File.ReadAllBytes(txFile);
+                if (bytes.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+                tx = JsonSerializer.Deserialize<ManagerUpdateTransaction>(bytes, JsonOptions);
+            }
+            catch
+            {
+                return new ManagerUpdateRecoveryReport(
+                    HasBlockedTransaction: true,
+                    FinalizedCommit: false,
+                    NoticeMessage: "Обнаружен повреждённый журнал обновления ZapretManager. Резервные файлы сохранены.",
+                    NoticeTone: "error",
+                    DiagnosticDetails: $"Файл: {txFile}");
+            }
+
+            if (tx is null || !string.Equals(Path.GetFullPath(tx.TargetExecutablePath), fullTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // Check if updater was killed right after writing a valid "ready" ack for the installed expected version.
+            var ackReady = TryCheckMatchingReadyAck(tx.AckFilePath, tx.TransactionId, tx.ExpectedVersion);
+            var actualVersion = NormalizeVersion(currentDisplayVersion ?? PortableExecutableValidator.ReadProductOrFileVersion(fullTarget) ?? string.Empty);
+            var versionMatches = !string.IsNullOrWhiteSpace(tx.ExpectedVersion) &&
+                string.Equals(actualVersion, NormalizeVersion(tx.ExpectedVersion), StringComparison.OrdinalIgnoreCase);
+
+            var serviceStateMatches = true;
+            if (tx.ServiceBelongsToTargetExecutable)
+            {
+                try
+                {
+                    var svc = new WindowsServiceManager().GetStatus();
+                    serviceStateMatches = tx.ServiceWasRunning ? svc.IsRunning : svc.IsStopped;
+                }
+                catch
+                {
+                    serviceStateMatches = false;
+                }
+            }
+
+            if (ackReady && versionMatches && serviceStateMatches &&
+                TryValidateExecutableNoThrow(fullTarget))
+            {
+                var committedPath = Path.ChangeExtension(txFile, ".committed.json");
+                var committedPayload = new
+                {
+                    transactionId = tx.TransactionId,
+                    expectedVersion = tx.ExpectedVersion,
+                    targetExecutablePath = fullTarget,
+                    backupExecutablePath = tx.BackupExecutablePath,
+                    runtimeVerified = true,
+                    committedAtUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                };
+                AtomicFile.Write(committedPath, JsonSerializer.SerializeToUtf8Bytes(committedPayload, JsonOptions));
+                StorageCleanupService.TryDeleteFileWithin(txFile, updateDirectory);
+                finalizedCommit = true;
+                continue;
+            }
+
+            var recoveryCmd = Path.Combine(updateDirectory, "recover-manager-update.cmd");
+            var details = $"Транзакция: {tx.TransactionId}; фаза: {tx.Phase}; резервная копия: {tx.BackupExecutablePath}" +
+                          (File.Exists(recoveryCmd) ? $"; скрипт восстановления: {recoveryCmd}" : string.Empty);
+            return new ManagerUpdateRecoveryReport(
+                HasBlockedTransaction: true,
+                FinalizedCommit: finalizedCommit,
+                NoticeMessage: "Обнаружено прерванное обновление ZapretManager. Временные файлы и резервная копия (.old) сохранены для безопасного восстановления.",
+                NoticeTone: "warn",
+                DiagnosticDetails: details);
+        }
+
+        // Check failed transactions to inform the user cleanly.
+        foreach (var failedFile in Directory.EnumerateFiles(updateDirectory, "tx-*.failed.json").ToArray())
+        {
+            try
+            {
+                ReadOnlySpan<byte> bytes = File.ReadAllBytes(failedFile);
+                if (bytes.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+                using var doc = JsonDocument.Parse(bytes.ToArray());
+                var root = doc.RootElement;
+                var error = root.TryGetProperty("error", out var errProp) ? errProp.GetString() : null;
+                var outcome = root.TryGetProperty("rollbackOutcome", out var outProp) ? outProp.GetString() : null;
+                var usable = root.TryGetProperty("usableExeAvailable", out var uaProp) && uaProp.ValueKind == JsonValueKind.True;
+                var backupPreserved = root.TryGetProperty("backupPreserved", out var bpProp) && bpProp.ValueKind == JsonValueKind.True;
+
+                if (!usable || backupPreserved || string.Equals(outcome, "RollbackFailed", StringComparison.OrdinalIgnoreCase))
+                {
+                    var recoveryCmd = Path.Combine(updateDirectory, "recover-manager-update.cmd");
+                    return new ManagerUpdateRecoveryReport(
+                        HasBlockedTransaction: true,
+                        FinalizedCommit: finalizedCommit,
+                        NoticeMessage: $"Предыдущее обновление ZapretManager завершилось ошибкой ({error ?? "неизвестная причина"}). Резервная копия (.old) сохранена.",
+                        NoticeTone: "error",
+                        DiagnosticDetails: File.Exists(recoveryCmd) ? $"Для ручного восстановления запустите: {recoveryCmd}" : failedFile);
+                }
+
+                // Cleanly rolled back (OriginalIntact or RestoredFromBackup) — archive as reported so user sees it once.
+                var reportedPath = failedFile[..^".failed.json".Length] + ".reported.json";
+                try
+                {
+                    if (File.Exists(reportedPath)) File.Delete(reportedPath);
+                    File.Move(failedFile, reportedPath);
+                }
+                catch
+                {
+                }
+
+                return new ManagerUpdateRecoveryReport(
+                    HasBlockedTransaction: false,
+                    FinalizedCommit: finalizedCommit,
+                    NoticeMessage: $"Обновление ZapretManager было отменено ({error ?? "сбой замены"}). Предыдущая версия восстановлена.",
+                    NoticeTone: "warn",
+                    DiagnosticDetails: $"Результат отката: {outcome ?? "Restored"}");
+            }
+            catch
+            {
+            }
+        }
+
+        return new ManagerUpdateRecoveryReport(false, finalizedCommit, null, null);
+    }
+
+    private static bool TryCheckMatchingReadyAck(string ackPath, string transactionId, string expectedVersion)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(ackPath) || !File.Exists(ackPath)) return false;
+            ReadOnlySpan<byte> bytes = File.ReadAllBytes(ackPath);
+            if (bytes.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+            using var doc = JsonDocument.Parse(bytes.ToArray());
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("transactionId", out var txProp) ||
+                !string.Equals(txProp.GetString(), transactionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!root.TryGetProperty("status", out var statusProp) ||
+                !string.Equals(statusProp.GetString(), "ready", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var ackVersion = root.TryGetProperty("version", out var verProp) ? verProp.GetString() : null;
+            return string.IsNullOrWhiteSpace(expectedVersion) ||
+                string.Equals(NormalizeVersion(ackVersion ?? string.Empty), NormalizeVersion(expectedVersion), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryValidateExecutableNoThrow(string path)
+    {
+        try
+        {
+            PortableExecutableValidator.ValidateWindowsExecutable(path, requireMatchingOsArchitecture: true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static string BuildRecoveryLauncherCmdContent()
+    {
+        return """
+@echo off
+setlocal
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0recover-manager-update.ps1"
+if errorlevel 1 (
+  echo.
+  echo Recovery reported an error. Check manager-update.log for details.
+  pause
+)
+endlocal
+""";
+    }
+
+    internal static string BuildRecoveryScriptContent()
+    {
+        return """
+param(
+    [string]$UpdateDirectory = $PSScriptRoot
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Test-ValidPeExecutable {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -lt 64) { return $false }
+        $header = New-Object byte[] 64
+        $read = $fs.Read($header, 0, 64)
+        if ($read -lt 64) { return $false }
+        if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) { return $false }
+        $peOffset = [System.BitConverter]::ToInt32($header, 0x3C)
+        if ($peOffset -lt 64 -or $peOffset -gt ($fs.Length - 6)) { return $false }
+        $fs.Position = $peOffset
+        $sig = New-Object byte[] 4
+        if ($fs.Read($sig, 0, 4) -lt 4) { return $false }
+        return ($sig[0] -eq 0x50 -and $sig[1] -eq 0x45 -and $sig[2] -eq 0x00 -and $sig[3] -eq 0x00)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Close() }
+    }
+}
+
+$candidates = @(Get-ChildItem -LiteralPath $UpdateDirectory -Filter 'tx-*.json' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notmatch '\.(committed|reported|recovered)\.json$' } |
+    Sort-Object LastWriteTimeUtc -Descending)
+
+if ($candidates.Count -eq 0) {
+    Write-Output 'Незавершённых транзакций обновления ZapretManager не найдено.'
+    exit 0
+}
+
+$txFile = $candidates[0]
+$tx = Get-Content -LiteralPath $txFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+$targetPath = [string]$tx.targetExecutablePath
+$backupPath = [string]$tx.backupExecutablePath
+$settingsBackup = [string]$tx.settingsBackupPath
+$settingsDir = [string]$tx.settingsDirectory
+$serviceName = [string]$tx.serviceName
+$serviceBelongs = [bool]$tx.serviceBelongsToTargetExecutable
+$serviceWasRunning = [bool]$tx.serviceWasRunning
+
+if ([string]::IsNullOrWhiteSpace($targetPath)) {
+    throw "В журнале $($txFile.Name) отсутствует targetExecutablePath."
+}
+
+if ($serviceBelongs -and -not [string]::IsNullOrWhiteSpace($serviceName)) {
+    $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+    if ($null -ne $svc -and $svc.Status -ne 'Stopped') {
+        Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
+        try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(25)) } catch { }
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($backupPath) -and (Test-Path -LiteralPath $backupPath)) {
+    if (-not (Test-ValidPeExecutable -Path $backupPath)) {
+        throw "Резервная копия $backupPath повреждена."
+    }
+    if (Test-Path -LiteralPath $targetPath) {
+        Remove-Item -LiteralPath $targetPath -Force
+    }
+    Move-Item -LiteralPath $backupPath -Destination $targetPath -Force
+} elseif (-not (Test-ValidPeExecutable -Path $targetPath)) {
+    throw "Не найдена исправная копия ZapretManager ($targetPath или $backupPath)."
+}
+
+if (-not [string]::IsNullOrWhiteSpace($settingsBackup) -and (Test-Path -LiteralPath $settingsBackup) -and -not [string]::IsNullOrWhiteSpace($settingsDir)) {
+    $settingsPath = Join-Path $settingsDir 'settings.json'
+    if (-not (Test-Path -LiteralPath $settingsPath)) {
+        Copy-Item -LiteralPath $settingsBackup -Destination $settingsPath -Force
+    }
+}
+
+if ($serviceBelongs -and $serviceWasRunning -and -not [string]::IsNullOrWhiteSpace($serviceName)) {
+    Start-Service -Name $serviceName -ErrorAction Stop
+    $svc = Get-Service -Name $serviceName -ErrorAction Stop
+    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(25))
+}
+
+$recoveredPath = [System.IO.Path]::ChangeExtension($txFile.FullName, '.recovered.json')
+@{
+    recoveredAtUtc = (Get-Date).ToUniversalTime().ToString('O')
+    targetExecutablePath = $targetPath
+    serviceRestarted = ($serviceBelongs -and $serviceWasRunning)
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $recoveredPath -Encoding UTF8
+Remove-Item -LiteralPath $txFile.FullName -Force -ErrorAction SilentlyContinue
+Write-Output "Восстановление ZapretManager завершено: $targetPath"
+""";
+    }
+
     internal static string BuildUpdateScriptContent()
     {
         return """
@@ -668,7 +1117,9 @@ param(
     [int]$ServiceWasRunningFlag = 0,
     [int]$RestoreHiddenFlag = 0,
     [string]$IsolatedSettingsDir = '',
-    [int]$AckTimeoutSeconds = 25
+    [int]$AckTimeoutSeconds = 25,
+    [string]$MutexName = '',
+    [int]$UnlockTimeoutMs = 15000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -688,6 +1139,38 @@ function Write-UpdateLog {
     } catch { }
 }
 
+function Test-ValidPeExecutable {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -lt 64) { return $false }
+        $header = New-Object byte[] 64
+        if ($fs.Read($header, 0, 64) -lt 64) { return $false }
+        if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) { return $false }
+        $peOffset = [System.BitConverter]::ToInt32($header, 0x3C)
+        if ($peOffset -lt 64 -or $peOffset -gt ($fs.Length - 6)) { return $false }
+        $fs.Position = $peOffset
+        $sig = New-Object byte[] 4
+        if ($fs.Read($sig, 0, 4) -lt 4) { return $false }
+        return ($sig[0] -eq 0x50 -and $sig[1] -eq 0x45 -and $sig[2] -eq 0x00 -and $sig[3] -eq 0x00)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Close() }
+    }
+}
+
+function Write-JsonAtomic {
+    param([string]$Path, [hashtable]$Data)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $tmp = $Path + '.tmp'
+    $json = $Data | ConvertTo-Json -Depth 5
+    Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
 function Wait-TargetExeUnlocked {
     param([string]$Path, [int]$TimeoutMs = 15000)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -698,7 +1181,7 @@ function Wait-TargetExeUnlocked {
             $fs.Close()
             return $true
         } catch {
-            Start-Sleep -Milliseconds 200
+            Start-Sleep -Milliseconds 150
         }
     }
     return $false
@@ -718,24 +1201,70 @@ function Build-LaunchArgs {
     return ,$list.ToArray()
 }
 
-Write-UpdateLog "Старт транзакционного обновления программы. Target=$TargetPath; ExpectedVersion=$ExpectedVersion; ServiceBelongs=$serviceBelongs; ServiceWasRunning=$serviceWasRunning; RestoreHidden=$restoreHidden."
+$script:currentPhase = 'Prepared'
+$serviceStoppedByUpdater = $false
+$targetMovedToBackup = $false
+$candidateInstalled = $false
+$serviceStartedOnCandidate = $false
 
-for ($i = 0; $i -lt 120; $i++) {
+function Update-TransactionPhase {
+    param([string]$Phase)
+    $script:currentPhase = $Phase
+    if ([string]::IsNullOrWhiteSpace($TransactionFilePath) -or -not (Test-Path -LiteralPath $TransactionFilePath)) { return }
     try {
-        Get-Process -Id $CurrentProcessId -ErrorAction Stop | Out-Null
-        Start-Sleep -Milliseconds 500
+        $existing = Get-Content -LiteralPath $TransactionFilePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $map = @{}
+        foreach ($prop in $existing.PSObject.Properties) {
+            $map[$prop.Name] = $prop.Value
+        }
+        $map['phase'] = $Phase
+        $map['updatedAtUtc'] = (Get-Date).ToUniversalTime().ToString('O')
+        $map['serviceStoppedByUpdater'] = $serviceStoppedByUpdater
+        $map['targetMovedToBackup'] = $targetMovedToBackup
+        $map['candidateInstalled'] = $candidateInstalled
+        $map['serviceStartedOnCandidate'] = $serviceStartedOnCandidate
+        Write-JsonAtomic -Path $TransactionFilePath -Data $map
+    } catch { }
+}
+
+$updaterMutex = $null
+$mutexAcquired = $false
+if (-not [string]::IsNullOrWhiteSpace($MutexName)) {
+    try {
+        $updaterMutex = New-Object System.Threading.Mutex($false, $MutexName)
+        try {
+            $mutexAcquired = $updaterMutex.WaitOne(5000)
+        } catch [System.Threading.AbandonedMutexException] {
+            $mutexAcquired = $true
+        }
+        if (-not $mutexAcquired) {
+            Write-UpdateLog "Другой процесс updater уже удерживает mutex $MutexName. Повторный запуск отменён."
+            exit 0
+        }
     } catch {
-        break
+        Write-UpdateLog "Не удалось инициализировать mutex updater: $($_.Exception.Message)"
     }
 }
 
-$backupCreated = $false
-$targetReplaced = $false
-$serviceStoppedByUpdater = $false
+Write-UpdateLog "Старт транзакционного обновления программы. Target=$TargetPath; ExpectedVersion=$ExpectedVersion; ServiceBelongs=$serviceBelongs; ServiceWasRunning=$serviceWasRunning; RestoreHidden=$restoreHidden."
+
+Update-TransactionPhase 'WaitingProcessExit'
+if ($CurrentProcessId -gt 0) {
+    for ($i = 0; $i -lt 120; $i++) {
+        try {
+            Get-Process -Id $CurrentProcessId -ErrorAction Stop | Out-Null
+            Start-Sleep -Milliseconds 500
+        } catch {
+            break
+        }
+    }
+}
+
 $serviceDowntime = $null
 $launchedCandidate = $null
 $updateSucceeded = $false
 $failureReason = ''
+$serviceRestoreError = ''
 
 try {
     if (Test-Path -LiteralPath $AckPath) {
@@ -743,6 +1272,7 @@ try {
     }
 
     if ($serviceBelongs -and $serviceWasRunning -and -not [string]::IsNullOrWhiteSpace($HostedServiceName)) {
+        Update-TransactionPhase 'StoppingService'
         Write-UpdateLog "Останавливаем службу $HostedServiceName перед заменой EXE."
         $serviceDowntime = [System.Diagnostics.Stopwatch]::StartNew()
         $svc = Get-Service -Name $HostedServiceName -ErrorAction Stop
@@ -751,27 +1281,39 @@ try {
             $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
             $serviceStoppedByUpdater = $true
         }
+        Update-TransactionPhase 'ServiceStopped'
         Write-UpdateLog "Служба $HostedServiceName перешла в состояние Stopped."
     } elseif ($serviceBelongs -and -not $serviceWasRunning) {
         Write-UpdateLog "Служба $HostedServiceName установлена, но остановлена — оставляем остановленной без переустановки."
     }
 
-    if (-not (Wait-TargetExeUnlocked -Path $TargetPath -TimeoutMs 15000)) {
+    if (-not (Wait-TargetExeUnlocked -Path $TargetPath -TimeoutMs $UnlockTimeoutMs)) {
         throw "Файл $TargetPath остался занят после завершения менеджера и службы."
     }
 
+    if (-not (Test-ValidPeExecutable -Path $SourcePath)) {
+        throw "Файл новой версии $SourcePath отсутствует или не является корректным Windows EXE."
+    }
+
+    Update-TransactionPhase 'MovingToBackup'
     if (Test-Path -LiteralPath $BackupPath) {
-        Remove-Item -LiteralPath $BackupPath -Force
+        if (Test-ValidPeExecutable -Path $TargetPath) {
+            Remove-Item -LiteralPath $BackupPath -Force
+        } else {
+            throw "Нельзя перезаписать резервную копию $BackupPath, так как текущий $TargetPath недоступен."
+        }
     }
 
     if (Test-Path -LiteralPath $TargetPath) {
         Move-Item -LiteralPath $TargetPath -Destination $BackupPath -Force
-        $backupCreated = $true
+        $targetMovedToBackup = $true
+        Update-TransactionPhase 'MovedToBackup'
         Write-UpdateLog "Текущий EXE перемещён во временную резервную копию $BackupPath."
     }
 
     Move-Item -LiteralPath $SourcePath -Destination $TargetPath -Force
-    $targetReplaced = $true
+    $candidateInstalled = $true
+    Update-TransactionPhase 'CandidateInstalled'
     Write-UpdateLog "Новый EXE установлен по пути $TargetPath."
 
     if ($serviceStoppedByUpdater -and -not [string]::IsNullOrWhiteSpace($HostedServiceName)) {
@@ -779,12 +1321,15 @@ try {
         Start-Service -Name $HostedServiceName -ErrorAction Stop
         $svc = Get-Service -Name $HostedServiceName -ErrorAction Stop
         $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(25))
+        $serviceStartedOnCandidate = $true
+        Update-TransactionPhase 'ServiceStartedOnCandidate'
         if ($null -ne $serviceDowntime) {
             $serviceDowntime.Stop()
             Write-UpdateLog ("Служба $HostedServiceName снова запущена. Время простоя: {0} мс." -f $serviceDowntime.ElapsedMilliseconds)
         }
     }
 
+    Update-TransactionPhase 'AwaitingAck'
     $launchArgs = Build-LaunchArgs -IncludeAck $true
     Write-UpdateLog ("Запускаем обновлённый ZapretManager для подтверждения готовности. Args={0}" -f ($launchArgs -join ' '))
     if ($launchArgs.Count -gt 0) {
@@ -840,11 +1385,33 @@ try {
         }
     }
 
-    $updateSucceeded = $true
-    Write-UpdateLog "Транзакция обновления подтверждена. Очищаем временную резервную копию и артефакты."
+    if (-not (Test-ValidPeExecutable -Path $TargetPath)) {
+        throw "Установленный файл $TargetPath не прошёл финальную проверку PE."
+    }
 
-    if ($backupCreated -and (Test-Path -LiteralPath $BackupPath)) {
-        Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
+    $committedTxPath = if (-not [string]::IsNullOrWhiteSpace($TransactionFilePath)) { [System.IO.Path]::ChangeExtension($TransactionFilePath, '.committed.json') } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($committedTxPath)) {
+        Write-JsonAtomic -Path $committedTxPath -Data @{
+            transactionId = $TransactionId
+            expectedVersion = $ExpectedVersion
+            targetExecutablePath = $TargetPath
+            backupExecutablePath = $BackupPath
+            runtimeVerified = $true
+            committedAtUtc = (Get-Date).ToUniversalTime().ToString('O')
+        }
+    }
+
+    $updateSucceeded = $true
+    Write-UpdateLog "Транзакция обновления подтверждена (Committed). Очищаем временную резервную копию и артефакты."
+
+    $backupCleaned = $true
+    if ($targetMovedToBackup -and (Test-Path -LiteralPath $BackupPath)) {
+        try {
+            Remove-Item -LiteralPath $BackupPath -Force -ErrorAction Stop
+        } catch {
+            $backupCleaned = $false
+            Write-UpdateLog "Отложенная очистка $BackupPath (файл занят): $($_.Exception.Message)"
+        }
     }
     if (-not [string]::IsNullOrWhiteSpace($SettingsBackupPath) -and (Test-Path -LiteralPath $SettingsBackupPath)) {
         Remove-Item -LiteralPath $SettingsBackupPath -Force -ErrorAction SilentlyContinue
@@ -855,6 +1422,9 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($TransactionFilePath) -and (Test-Path -LiteralPath $TransactionFilePath)) {
         Remove-Item -LiteralPath $TransactionFilePath -Force -ErrorAction SilentlyContinue
     }
+    if ($backupCleaned -and -not [string]::IsNullOrWhiteSpace($committedTxPath) -and (Test-Path -LiteralPath $committedTxPath)) {
+        Remove-Item -LiteralPath $committedTxPath -Force -ErrorAction SilentlyContinue
+    }
     if (-not [string]::IsNullOrWhiteSpace($StagingDir) -and (Test-Path -LiteralPath $StagingDir)) {
         Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -863,7 +1433,9 @@ try {
 }
 catch {
     $failureReason = $_.Exception.Message
-    Write-UpdateLog "ОШИБКА ОБНОВЛЕНИЯ: $failureReason. Выполняем откат."
+    Write-UpdateLog "ОШИБКА ОБНОВЛЕНИЯ (фаза $($script:currentPhase)): $failureReason. Выполняем откат."
+    $failedPhase = $script:currentPhase
+    Update-TransactionPhase 'RollingBack'
 
     if ($null -ne $launchedCandidate) {
         try {
@@ -874,7 +1446,8 @@ catch {
         } catch { }
     }
 
-    if ($serviceBelongs -and -not [string]::IsNullOrWhiteSpace($HostedServiceName)) {
+    # Stop service in catch ONLY if we started it on the candidate (or candidate was installed and service is running).
+    if ($serviceBelongs -and ($serviceStartedOnCandidate -or $candidateInstalled) -and -not [string]::IsNullOrWhiteSpace($HostedServiceName)) {
         try {
             $svc = Get-Service -Name $HostedServiceName -ErrorAction SilentlyContinue
             if ($null -ne $svc -and $svc.Status -ne 'Stopped') {
@@ -884,23 +1457,45 @@ catch {
         } catch { }
     }
 
-    $restoredExe = $false
-    if ($backupCreated -and (Test-Path -LiteralPath $BackupPath)) {
+    $usableExeAvailable = $false
+    $restoredFromBackup = $false
+    $rollbackOutcome = 'RollbackFailed'
+
+    if (-not $targetMovedToBackup -and -not $candidateInstalled) {
+        # Replacement never started: check if original TargetPath is still intact on disk!
+        if (Test-ValidPeExecutable -Path $TargetPath) {
+            $usableExeAvailable = $true
+            $rollbackOutcome = 'OriginalIntact'
+            Write-UpdateLog "Замена EXE не выполнялась; исходный файл $TargetPath цел и используется для восстановления."
+        } else {
+            Write-UpdateLog "КРИТИЧЕСКАЯ ОШИБКА: замена не начиналась, но исходный файл $TargetPath отсутствует или повреждён."
+        }
+    } elseif ($targetMovedToBackup -and (Test-Path -LiteralPath $BackupPath)) {
         try {
             Wait-TargetExeUnlocked -Path $TargetPath -TimeoutMs 10000 | Out-Null
             if (Test-Path -LiteralPath $TargetPath) {
                 Remove-Item -LiteralPath $TargetPath -Force -ErrorAction Stop
             }
             Move-Item -LiteralPath $BackupPath -Destination $TargetPath -Force -ErrorAction Stop
-            $restoredExe = $true
-            Write-UpdateLog "Предыдущий EXE успешно восстановлен из $BackupPath."
+            if (Test-ValidPeExecutable -Path $TargetPath) {
+                $usableExeAvailable = $true
+                $restoredFromBackup = $true
+                $rollbackOutcome = 'RestoredFromBackup'
+                Write-UpdateLog "Предыдущий EXE успешно восстановлен из $BackupPath."
+            } else {
+                Write-UpdateLog "КРИТИЧЕСКАЯ ОШИБКА: восстановленный из $BackupPath файл не прошёл проверку PE."
+            }
         } catch {
             Write-UpdateLog "КРИТИЧЕСКАЯ ОШИБКА ОТКАТА EXE: $($_.Exception.Message). Резервная копия $BackupPath сохранена."
         }
+    } else {
+        Write-UpdateLog "КРИТИЧЕСКАЯ ОШИБКА: не найдена резервная копия $BackupPath для отката после фазы $failedPhase."
     }
 
+    # Restore settings backup only if candidate was launched or live settings file is missing.
     if (-not [string]::IsNullOrWhiteSpace($SettingsBackupPath) -and (Test-Path -LiteralPath $SettingsBackupPath) -and
-        -not [string]::IsNullOrWhiteSpace($SettingsFilePath)) {
+        -not [string]::IsNullOrWhiteSpace($SettingsFilePath) -and
+        ($null -ne $launchedCandidate -or -not (Test-Path -LiteralPath $SettingsFilePath))) {
         try {
             Copy-Item -LiteralPath $SettingsBackupPath -Destination $SettingsFilePath -Force -ErrorAction Stop
             Write-UpdateLog "Настройки восстановлены из резервной копии $SettingsBackupPath."
@@ -909,33 +1504,46 @@ catch {
         }
     }
 
-    if ($serviceBelongs -and $serviceWasRunning -and $restoredExe -and -not [string]::IsNullOrWhiteSpace($HostedServiceName)) {
+    # Restore running service ONLY if updater stopped it (and original/restored EXE is usable). Never start a previously stopped service!
+    if ($usableExeAvailable -and $serviceBelongs -and $serviceWasRunning -and $serviceStoppedByUpdater -and -not [string]::IsNullOrWhiteSpace($HostedServiceName)) {
         try {
             Start-Service -Name $HostedServiceName -ErrorAction Stop
             $svc = Get-Service -Name $HostedServiceName -ErrorAction Stop
             $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(25))
             Write-UpdateLog "Служба $HostedServiceName восстановлена в рабочее состояние."
         } catch {
-            Write-UpdateLog "Не удалось повторно запустить службу после отката: $($_.Exception.Message)"
+            $serviceRestoreError = $_.Exception.Message
+            Write-UpdateLog "Не удалось повторно запустить службу после отката: $serviceRestoreError"
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($TransactionFilePath) -and (Test-Path -LiteralPath $TransactionFilePath)) {
+    if (-not [string]::IsNullOrWhiteSpace($TransactionFilePath)) {
         try {
             $failedTxPath = [System.IO.Path]::ChangeExtension($TransactionFilePath, '.failed.json')
-            $diagObj = @{
+            Write-JsonAtomic -Path $failedTxPath -Data @{
                 transactionId = $TransactionId
+                failedPhase = $failedPhase
+                rollbackOutcome = $rollbackOutcome
                 failedAtUtc = (Get-Date).ToUniversalTime().ToString('O')
                 error = $failureReason
-                restoredExe = $restoredExe
+                serviceRestoreError = $serviceRestoreError
+                usableExeAvailable = $usableExeAvailable
+                restoredFromBackup = $restoredFromBackup
+                restoredExe = $usableExeAvailable
+                targetMovedToBackup = $targetMovedToBackup
+                candidateInstalled = $candidateInstalled
+                serviceStoppedByUpdater = $serviceStoppedByUpdater
+                targetExecutablePath = $TargetPath
+                backupExecutablePath = $BackupPath
                 backupPreserved = (Test-Path -LiteralPath $BackupPath)
             }
-            $diagObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $failedTxPath -Encoding UTF8
-            Remove-Item -LiteralPath $TransactionFilePath -Force -ErrorAction SilentlyContinue
+            if ($rollbackOutcome -in @('OriginalIntact', 'RestoredFromBackup') -and (Test-Path -LiteralPath $TransactionFilePath)) {
+                Remove-Item -LiteralPath $TransactionFilePath -Force -ErrorAction SilentlyContinue
+            }
         } catch { }
     }
 
-    if ($restoredExe) {
+    if ($usableExeAvailable) {
         try {
             $restoreArgs = Build-LaunchArgs -IncludeAck $false
             if ($restoreArgs.Count -gt 0) {
@@ -943,13 +1551,19 @@ catch {
             } else {
                 Start-Process -FilePath $TargetPath | Out-Null
             }
-            Write-UpdateLog "Предыдущая версия ZapretManager запущена после отката."
+            Write-UpdateLog "Исходная версия ZapretManager запущена после отмены обновления ($rollbackOutcome)."
         } catch {
             Write-UpdateLog "Не удалось запустить восстановленную версию: $($_.Exception.Message)"
         }
     }
 }
 finally {
+    if ($mutexAcquired -and $null -ne $updaterMutex) {
+        try { $updaterMutex.ReleaseMutex() } catch { }
+    }
+    if ($null -ne $updaterMutex) {
+        try { $updaterMutex.Dispose() } catch { }
+    }
     if ($updateSucceeded) {
         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     }

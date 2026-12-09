@@ -63,6 +63,32 @@ public sealed class AppSettingsService
             ?? throw new InvalidDataException("Файл настроек пуст.");
     }
 
+    internal bool EnsureLegacySnapshotOnStartup()
+    {
+        var backup = _settingsPath + ".v1.1.0.bak";
+        if (!File.Exists(_settingsPath) || File.Exists(backup))
+        {
+            return false;
+        }
+
+        try
+        {
+            var previous = LoadForMigration();
+            if (previous.SchemaVersion >= 2)
+            {
+                return false;
+            }
+
+            var bytes = File.ReadAllBytes(_settingsPath);
+            AtomicFile.Write(backup, bytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal void SaveMigrated(AppSettings settings)
     {
         var backup = _settingsPath + ".v1.1.0.bak";
@@ -71,7 +97,7 @@ public sealed class AppSettingsService
             var previous = LoadForMigration();
             if (previous.SchemaVersion < 2 && !File.Exists(backup))
             {
-                File.Copy(_settingsPath, backup);
+                AtomicFile.Write(backup, File.ReadAllBytes(_settingsPath));
             }
         }
         settings.SchemaVersion = 2;

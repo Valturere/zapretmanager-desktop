@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace ZapretManager.Services;
@@ -13,6 +14,9 @@ internal sealed class StorageCleanupService
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex CompletedTxPattern = new(
         @"^(tx|ack)-[0-9a-f]{32}\.json$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex SettingsBackupPattern = new(
+        @"^settings-[0-9a-f]{32}\.bak\.json$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public sealed record CleanupReport(int DeletedFiles, int DeletedDirectories, IReadOnlyList<string> DeferredPaths);
@@ -45,99 +49,152 @@ internal sealed class StorageCleanupService
         string? appDataRoot = null,
         string? activeManagerExecutablePath = null,
         string? activeTransactionId = null,
-        bool allowBackupExeCleanup = false)
+        bool allowBackupExeCleanup = false,
+        string? currentDisplayVersion = null)
     {
         var deletedFiles = 0;
         var deletedDirs = 0;
         var deferred = new List<string>();
         var updateDir = AppDataPaths.GetManagerUpdateDirectory(appDataRoot);
 
+        // Never run cleanup while an active updater process holds the self-update mutex.
+        if (!string.IsNullOrWhiteSpace(activeManagerExecutablePath) &&
+            ManagerUpdateService.IsUpdaterMutexHeld(activeManagerExecutablePath))
+        {
+            deferred.Add(updateDir);
+            return new CleanupReport(0, 0, deferred);
+        }
+
         if (Directory.Exists(updateDir) && !IsReparsePoint(updateDir))
         {
-            var hasFailedTransaction = Directory.EnumerateFiles(updateDir, "tx-*.failed.json").Any();
+            var allFiles = SafeEnumerateFiles(updateDir).ToArray();
+            var hasUnfinishedTx = HasUnfinishedOrProtectingTransaction(allFiles, activeTransactionId);
+            var verifiedCommitFile = FindVerifiedCommittedTransaction(allFiles, activeManagerExecutablePath, currentDisplayVersion);
 
-            foreach (var dir in SafeEnumerateDirectories(updateDir))
+            // Preserve staging, scripts, journals, settings backups, and .old whenever ANY unfinished or failed transaction exists!
+            if (!hasUnfinishedTx)
             {
-                var name = Path.GetFileName(dir);
-                if (!name.StartsWith("staging-", StringComparison.OrdinalIgnoreCase))
+                foreach (var dir in SafeEnumerateDirectories(updateDir))
                 {
-                    continue;
+                    var name = Path.GetFileName(dir);
+                    if (!name.StartsWith("staging-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(activeTransactionId) &&
+                        name.EndsWith(activeTransactionId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (TryDeleteDirectoryWithin(dir, updateDir))
+                    {
+                        deletedDirs++;
+                    }
+                    else
+                    {
+                        deferred.Add(dir);
+                    }
                 }
 
-                if (!string.IsNullOrWhiteSpace(activeTransactionId) &&
-                    name.EndsWith(activeTransactionId, StringComparison.OrdinalIgnoreCase))
+                // Delete ZapretManager.exe.old ONLY when explicitly permitted AND a verified committed transaction proves
+                // the active EXE is valid, matches ExpectedVersion, and runtime restoration succeeded.
+                var backupDeletedOrAbsent = true;
+                if (allowBackupExeCleanup &&
+                    verifiedCommitFile is not null &&
+                    !string.IsNullOrWhiteSpace(activeManagerExecutablePath))
                 {
-                    continue;
+                    var fullExe = Path.GetFullPath(activeManagerExecutablePath);
+                    var exeDir = Path.GetDirectoryName(fullExe);
+                    var backupExe = fullExe + ".old";
+                    if (!string.IsNullOrWhiteSpace(exeDir) && File.Exists(backupExe) && File.Exists(fullExe))
+                    {
+                        if (TryDeleteFileWithin(backupExe, exeDir))
+                        {
+                            deletedFiles++;
+                        }
+                        else
+                        {
+                            backupDeletedOrAbsent = false;
+                            deferred.Add(backupExe);
+                        }
+                    }
+                }
+                else if (allowBackupExeCleanup && !string.IsNullOrWhiteSpace(activeManagerExecutablePath))
+                {
+                    var unknownBackup = Path.GetFullPath(activeManagerExecutablePath) + ".old";
+                    if (File.Exists(unknownBackup))
+                    {
+                        // Do NOT blindly delete an unknown .old without verified commit evidence!
+                        deferred.Add(unknownBackup);
+                    }
                 }
 
-                if (TryDeleteDirectoryWithin(dir, updateDir))
+                foreach (var file in allFiles)
                 {
-                    deletedDirs++;
-                }
-                else
-                {
-                    deferred.Add(dir);
-                }
-            }
+                    var name = Path.GetFileName(file);
+                    if (name.EndsWith(".failed.json", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("manager-update.log", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("manager-update.previous.log", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
-            foreach (var file in SafeEnumerateFiles(updateDir))
-            {
-                var name = Path.GetFileName(file);
-                if (name.EndsWith(".failed.json", StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("manager-update.log", StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("manager-update.previous.log", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                    if (name.EndsWith(".committed.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Keep the committed proof file if .old deletion was deferred!
+                        if (!backupDeletedOrAbsent && string.Equals(file, verifiedCommitFile, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
 
-                var isOwnedTemp =
-                    ManagerUpdateScriptPattern.IsMatch(name) ||
-                    CompletedTxPattern.IsMatch(name) ||
-                    name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
-                    (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                     name.StartsWith("ZapretManager", StringComparison.OrdinalIgnoreCase));
+                        if (TryDeleteFileWithin(file, updateDir)) deletedFiles++;
+                        else deferred.Add(file);
+                        continue;
+                    }
 
-                if (!isOwnedTemp)
-                {
-                    continue;
-                }
+                    var isOwnedTemp =
+                        ManagerUpdateScriptPattern.IsMatch(name) ||
+                        SettingsBackupPattern.IsMatch(name) ||
+                        name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("recover-manager-update.ps1", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("recover-manager-update.cmd", StringComparison.OrdinalIgnoreCase) ||
+                        (name.StartsWith("ack-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) ||
+                        (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                         name.StartsWith("ZapretManager", StringComparison.OrdinalIgnoreCase));
 
-                if (!string.IsNullOrWhiteSpace(activeTransactionId) &&
-                    name.Contains(activeTransactionId, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                    if (!isOwnedTemp)
+                    {
+                        continue;
+                    }
 
-                if (TryDeleteFileWithin(file, updateDir))
-                {
-                    deletedFiles++;
-                }
-                else
-                {
-                    deferred.Add(file);
-                }
-            }
+                    if (!string.IsNullOrWhiteSpace(activeTransactionId) &&
+                        name.Contains(activeTransactionId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
-            RotateLogIfNeeded(Path.Combine(updateDir, "manager-update.log"));
-
-            // Only remove temporary manager backup EXE when explicitly confirmed and no failed transaction exists.
-            if (allowBackupExeCleanup && !hasFailedTransaction && !string.IsNullOrWhiteSpace(activeManagerExecutablePath))
-            {
-                var fullExe = Path.GetFullPath(activeManagerExecutablePath);
-                var exeDir = Path.GetDirectoryName(fullExe);
-                var backupExe = fullExe + ".old";
-                if (!string.IsNullOrWhiteSpace(exeDir) && File.Exists(backupExe) && File.Exists(fullExe))
-                {
-                    if (TryDeleteFileWithin(backupExe, exeDir))
+                    if (TryDeleteFileWithin(file, updateDir))
                     {
                         deletedFiles++;
                     }
                     else
                     {
-                        deferred.Add(backupExe);
+                        deferred.Add(file);
                     }
                 }
             }
+            else if (!string.IsNullOrWhiteSpace(activeManagerExecutablePath))
+            {
+                var preservedBackup = Path.GetFullPath(activeManagerExecutablePath) + ".old";
+                if (File.Exists(preservedBackup))
+                {
+                    deferred.Add(preservedBackup);
+                }
+            }
+
+            RotateLogIfNeeded(Path.Combine(updateDir, "manager-update.log"));
         }
 
         var tempWork = AppDataPaths.GetTempWorkDirectory();
@@ -381,6 +438,131 @@ internal sealed class StorageCleanupService
         catch
         {
         }
+    }
+
+    private static bool HasUnfinishedOrProtectingTransaction(string[] files, string? activeTransactionId)
+    {
+        foreach (var file in files)
+        {
+            var name = Path.GetFileName(file);
+            if (!name.StartsWith("tx-", StringComparison.OrdinalIgnoreCase) ||
+                !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (name.EndsWith(".committed.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".reported.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".recovered.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (name.EndsWith(".failed.json", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    ReadOnlySpan<byte> bytes = File.ReadAllBytes(file);
+                    if (bytes.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+                    using var doc = JsonDocument.Parse(bytes.ToArray());
+                    var root = doc.RootElement;
+                    var hasUsableFalse = root.TryGetProperty("usableExeAvailable", out var ua) && ua.ValueKind == JsonValueKind.False;
+                    var hasBackupPreserved = root.TryGetProperty("backupPreserved", out var bp) && bp.ValueKind == JsonValueKind.True;
+                    var isRollbackFailed = root.TryGetProperty("rollbackOutcome", out var ro) &&
+                        string.Equals(ro.GetString(), "RollbackFailed", StringComparison.OrdinalIgnoreCase);
+                    if (hasUsableFalse || hasBackupPreserved || isRollbackFailed)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(activeTransactionId) &&
+                name.Contains(activeTransactionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Plain uncommitted tx-<id>.json -> unfinished transaction!
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string? FindVerifiedCommittedTransaction(
+        string[] files,
+        string? activeManagerExecutablePath,
+        string? currentDisplayVersion)
+    {
+        if (string.IsNullOrWhiteSpace(activeManagerExecutablePath) || !File.Exists(activeManagerExecutablePath))
+        {
+            return null;
+        }
+
+        var fullExe = Path.GetFullPath(activeManagerExecutablePath);
+        try
+        {
+            PortableExecutableValidator.ValidateWindowsExecutable(fullExe, requireMatchingOsArchitecture: true);
+        }
+        catch
+        {
+            return null;
+        }
+
+        var actualVersion = ManagerUpdateService.NormalizeVersion(
+            currentDisplayVersion ?? PortableExecutableValidator.ReadProductOrFileVersion(fullExe) ?? string.Empty);
+
+        foreach (var file in files)
+        {
+            var name = Path.GetFileName(file);
+            if (!name.StartsWith("tx-", StringComparison.OrdinalIgnoreCase) ||
+                !name.EndsWith(".committed.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                ReadOnlySpan<byte> bytes = File.ReadAllBytes(file);
+                if (bytes.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+                using var doc = JsonDocument.Parse(bytes.ToArray());
+                var root = doc.RootElement;
+                var target = root.TryGetProperty("targetExecutablePath", out var targetProp) ? targetProp.GetString() : null;
+                var expectedVersion = root.TryGetProperty("expectedVersion", out var verProp) ? verProp.GetString() : null;
+                var runtimeVerified = root.TryGetProperty("runtimeVerified", out var rvProp) && rvProp.ValueKind == JsonValueKind.True;
+
+                if (!runtimeVerified || string.IsNullOrWhiteSpace(target))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(Path.GetFullPath(target), fullExe, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(expectedVersion) &&
+                    !string.IsNullOrWhiteSpace(actualVersion) &&
+                    !string.Equals(ManagerUpdateService.NormalizeVersion(expectedVersion), actualVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                return file;
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
     }
 
     private static IEnumerable<string> SafeEnumerateDirectories(string root)
