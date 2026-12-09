@@ -78,6 +78,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     public string? BlockedFlowsealRecoveryMessage => _flowsealRecoveryError;
     public string? Operation { get; set; }
     public Func<bool>? IsWindowVisibleProvider { get; set; }
+    public Func<string, CancellationToken, Task<bool>>? PrepareForShutdownAsync { get; set; }
     public event Action? Changed;
     public event Action<string>? UpdateAvailable;
     public event Action? ShutdownRequested;

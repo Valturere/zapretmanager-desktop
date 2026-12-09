@@ -228,3 +228,32 @@
 - не добавлять блок проблем на главной странице («Обзор»);
 - не проверять папку «Загрузки»;
 - не копировать исходники сторонних конкурирующих проектов.
+
+
+---
+
+## Последнее исправление перед публикацией 2.0.0 (самообновление и удаление через GUI)
+
+- **Актуальная финальная сборка**: `Release\2.0.0\ZapretManager.exe`
+- **Версия PE**: `ProductVersion = 2.0.0`, `FileVersion = 2.0.0.0`, `AssemblyVersion = 2.0.0.0`
+- **Размер**: `76,671,869` байт (`73.12 MB`, Single-File Self-Contained `win-x64`)
+- **SHA-256**: `70296C22D626D0826AB7D46EDC05D5BCAA4C3626BEAEB1DE28EB5EF1CB2E880C`
+- **Предыдущая сборка 2.0.0 (сохранена как техническая точка восстановления)**: `Release\2.0.0-pre-selfupdate-fix\ZapretManager.exe` (`SHA-256: 7FB2260983C86B7F558FA18C9E2181C68315F43F0E8A2D23FCE240E0C5BE1DCE`)
+
+### Причина проблемы и исправление
+- При нажатии «Обновить» / «Удалить программу» в React-интерфейсе выполнялась блокирующая операция `component` (`_activeOperation != null`), внутри которой синхронно вызывался `ShutdownRequested?.Invoke()` → `Dispatcher.Invoke(Close)` до выхода из `ExecuteRequestAsync`; `OnClosing` видел `HasBlockingNonSaveOperation == true`, отменял закрытие окна и показывал предупреждение, из-за чего внешний updater продолжал ждать завершения процесса, а по истечении цикла ожидания не проверял, действительно ли процесс завершился.
+- Исправлено:
+  1. В `Desktop/DesktopSession.cs`, `Desktop/DesktopSession.Telegram.cs` и `Desktop/DesktopWindow.xaml.cs` добавлен предварительный handshake `PrepareForShutdownAsync` (`PrepareForShutdownFromHostAsync`) до фиксации состояния (`CaptureManagerState`) и до запуска внешнего updater (`LaunchTransactionalUpdateAsync`) или `ProgramRemovalService`: сначала скачивается и проверяется новый EXE, затем завершается очередь автосохранения React (`prepareRelease` `mode="shutdown"`) и C# `_settingsRequestGate`, при отказе/ошибке сохранения операция безопасно отменяется с очисткой staging без запуска updater.
+  2. Во время `PrepareForShutdownFromHostAsync` допускается завершение ожидающего `saveNetwork` без взаимной блокировки с внешней операцией `component`.
+  3. После запуска updater/удаления `ShutdownRequested` планирует подтверждённое штатное завершение (`CompleteConfirmedShutdown` с `_exitConfirmed = true`) после выхода из `ExecuteRequestAsync` без отключения защиты `HasBlockingNonSaveOperation` для остальных операций и без принудительного `Kill`.
+  4. В `Services/ManagerUpdateService.cs` и `Services/ProgramRemovalService.cs` добавлена явная проверка завершения основного процесса по таймауту (`ProcessExitTimeoutSeconds`, по умолчанию 60 с): если основной процесс не завершился, updater безопасно отменяет транзакцию (`AbortedProcessRunning`) **до** остановки службы и **до** любых изменений файлов, не запуская дублирующий экземпляр и не убивая работающий процесс.
+
+### Проверки
+- **Реальное самообновление через кнопку «Обновить» нового React-интерфейса** на изолированной копии (`ZAPRETMANAGER_APPDATA_ROOT`, локальный loopback HTTP-сервер с тестовым кандидатом `2.0.1`):
+  - на странице «Настройки» включено «Сворачивание в трей» → автосохранено в `settings.json`;
+  - на странице «Компоненты» нажато «Обновить» → подтверждено «Обновить ZapretManager до 2.0.1?»;
+  - исходный процесс `2.0.0` (`PID 25072`) штатно завершился за `< 100 мс` без зависания и блокировок;
+  - updater заменил EXE на `2.0.1` (`SHA-256: 0F1D9290E2E5965312B3C1D17725F7D97CD542C3AB3C20E1F31C1F763894A0D3`), запустил `2.0.1` (`PID 37384`), получил readiness ack (`version=2.0.1; mode=visible-react`), подтвердил транзакцию и удалил временный `.old` и staging за `1.46 с`;
+  - настройка `MinimizeToTrayEnabled = true` сохранилась, `ZapretManager.exe.old` удалён;
+  - живая установка, `WinDivert`, `ipset-all.txt` (`543,905` байт) и `%LOCALAPPDATA%\ZapretManager\settings.json` (`SHA-256: E0B4DFD4...`) не изменялись.
+- **Автоматические тесты**: `134 / 134` C# (`dotnet test -c Release`, включая 3 новых теста в `Tests/Final200ReleaseTests.cs`: отмена самообновления при отказе `PrepareForShutdownAsync`, отмена удаления при отказе `PrepareForShutdownAsync`, безопасная отмена updater при незавершившемся основном процессе) + `10 / 10` frontend (`npm test`) + `tsc --noEmit` (`0` ошибок).

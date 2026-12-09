@@ -372,6 +372,7 @@ public sealed class ManagerUpdateService
         ServiceRegistrationSnapshot serviceSnapshot,
         string? isolatedSettingsDirectory = null,
         int ackTimeoutSeconds = 25,
+        int processExitTimeoutSeconds = 60,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(downloadedExecutablePath) || !File.Exists(downloadedExecutablePath))
@@ -490,6 +491,7 @@ public sealed class ManagerUpdateService
         argsBuilder.Append($"-RestoreHiddenFlag {(restoreHiddenInTray ? 1 : 0)} ");
         argsBuilder.Append($"-IsolatedSettingsDir {QuoteArgument(isolatedSettingsDirectory ?? string.Empty)} ");
         argsBuilder.Append($"-AckTimeoutSeconds {Math.Clamp(ackTimeoutSeconds, 5, 120)} ");
+        argsBuilder.Append($"-ProcessExitTimeoutSeconds {Math.Clamp(processExitTimeoutSeconds, 1, 300)} ");
         argsBuilder.Append($"-MutexName {QuoteArgument(mutexName)}");
 
         var startInfo = new ProcessStartInfo
@@ -1118,6 +1120,7 @@ param(
     [int]$RestoreHiddenFlag = 0,
     [string]$IsolatedSettingsDir = '',
     [int]$AckTimeoutSeconds = 25,
+    [int]$ProcessExitTimeoutSeconds = 60,
     [string]$MutexName = '',
     [int]$UnlockTimeoutMs = 15000
 )
@@ -1249,12 +1252,21 @@ if (-not [string]::IsNullOrWhiteSpace($MutexName)) {
 Write-UpdateLog "Старт транзакционного обновления программы. Target=$TargetPath; ExpectedVersion=$ExpectedVersion; ServiceBelongs=$serviceBelongs; ServiceWasRunning=$serviceWasRunning; RestoreHidden=$restoreHidden."
 
 Update-TransactionPhase 'WaitingProcessExit'
+$processExited = $true
+$abortedWhileMainProcessAlive = $false
 if ($CurrentProcessId -gt 0) {
-    for ($i = 0; $i -lt 120; $i++) {
+    $processExited = $false
+    $exitWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($exitWatch.Elapsed.TotalSeconds -lt $ProcessExitTimeoutSeconds) {
         try {
-            Get-Process -Id $CurrentProcessId -ErrorAction Stop | Out-Null
-            Start-Sleep -Milliseconds 500
+            $mainProc = Get-Process -Id $CurrentProcessId -ErrorAction Stop
+            if ($mainProc.HasExited) {
+                $processExited = $true
+                break
+            }
+            Start-Sleep -Milliseconds 250
         } catch {
+            $processExited = $true
             break
         }
     }
@@ -1267,6 +1279,11 @@ $failureReason = ''
 $serviceRestoreError = ''
 
 try {
+    if (-not $processExited) {
+        $abortedWhileMainProcessAlive = $true
+        throw "Основной процесс ZapretManager (PID $CurrentProcessId) не завершился за $ProcessExitTimeoutSeconds сек. Обновление безопасно отменено до остановки службы и изменения файлов."
+    }
+
     if (Test-Path -LiteralPath $AckPath) {
         Remove-Item -LiteralPath $AckPath -Force -ErrorAction SilentlyContinue
     }
@@ -1461,7 +1478,16 @@ catch {
     $restoredFromBackup = $false
     $rollbackOutcome = 'RollbackFailed'
 
-    if (-not $targetMovedToBackup -and -not $candidateInstalled) {
+    if ($abortedWhileMainProcessAlive) {
+        if (Test-ValidPeExecutable -Path $TargetPath) {
+            $usableExeAvailable = $true
+        }
+        $rollbackOutcome = 'AbortedProcessRunning'
+        Write-UpdateLog "Основной процесс (PID $CurrentProcessId) всё ещё работает — служба и файлы не изменялись; отменяем транзакцию без перезапуска."
+        if (-not [string]::IsNullOrWhiteSpace($StagingDir) -and (Test-Path -LiteralPath $StagingDir)) {
+            Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } elseif (-not $targetMovedToBackup -and -not $candidateInstalled) {
         # Replacement never started: check if original TargetPath is still intact on disk!
         if (Test-ValidPeExecutable -Path $TargetPath) {
             $usableExeAvailable = $true
@@ -1537,13 +1563,13 @@ catch {
                 backupExecutablePath = $BackupPath
                 backupPreserved = (Test-Path -LiteralPath $BackupPath)
             }
-            if ($rollbackOutcome -in @('OriginalIntact', 'RestoredFromBackup') -and (Test-Path -LiteralPath $TransactionFilePath)) {
+            if ($rollbackOutcome -in @('OriginalIntact', 'RestoredFromBackup', 'AbortedProcessRunning') -and (Test-Path -LiteralPath $TransactionFilePath)) {
                 Remove-Item -LiteralPath $TransactionFilePath -Force -ErrorAction SilentlyContinue
             }
         } catch { }
     }
 
-    if ($usableExeAvailable) {
+    if ($usableExeAvailable -and -not $abortedWhileMainProcessAlive) {
         try {
             $restoreArgs = Build-LaunchArgs -IncludeAck $false
             if ($restoreArgs.Count -gt 0) {

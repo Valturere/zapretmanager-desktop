@@ -174,7 +174,9 @@ internal sealed partial class DesktopSession
             }
             else
             {
-                info = await _managerUpdates.GetUpdateInfoAsync(currentVersion, token);
+                info = ManagerUpdateFetcher is not null
+                    ? await ManagerUpdateFetcher(currentVersion, token)
+                    : await _managerUpdates.GetUpdateInfoAsync(currentVersion, token);
                 var nowUtc = GetUtcNow();
                 _updateState = _updateState with
                 {
@@ -204,24 +206,41 @@ internal sealed partial class DesktopSession
                 verifyVersionMatch: true,
                 cancellationToken: token);
 
-            var visible = IsWindowVisibleProvider?.Invoke() ?? true;
-            var managerState = _stateService.CaptureManagerState(
-                currentExecutable,
-                currentVersion,
-                windowVisible: visible,
-                startedHidden: !visible,
-                settingsDirectory: settingsService.SettingsDirectory);
+            try
+            {
+                if (PrepareForShutdownAsync is not null)
+                {
+                    var readyToExit = await PrepareForShutdownAsync("selfUpdate", token);
+                    if (!readyToExit)
+                    {
+                        throw new OperationCanceledException("Обновление отменено: не удалось завершить сохранение настроек или выход не подтверждён.");
+                    }
+                }
 
-            await _managerUpdates.LaunchTransactionalUpdateAsync(
-                stagedPath,
-                currentExecutable,
-                Environment.ProcessId,
-                info.LatestVersion,
-                settingsService.SettingsDirectory,
-                restoreHiddenInTray: !visible,
-                serviceSnapshot: managerState.Service,
-                isolatedSettingsDirectory: isolated ? settingsService.SettingsDirectory : null,
-                cancellationToken: token);
+                var visible = IsWindowVisibleProvider?.Invoke() ?? true;
+                var managerState = _stateService.CaptureManagerState(
+                    currentExecutable,
+                    currentVersion,
+                    windowVisible: visible,
+                    startedHidden: !visible,
+                    settingsDirectory: settingsService.SettingsDirectory);
+
+                await _managerUpdates.LaunchTransactionalUpdateAsync(
+                    stagedPath,
+                    currentExecutable,
+                    Environment.ProcessId,
+                    info.LatestVersion,
+                    settingsService.SettingsDirectory,
+                    restoreHiddenInTray: !visible,
+                    serviceSnapshot: managerState.Service,
+                    isolatedSettingsDirectory: isolated ? settingsService.SettingsDirectory : null,
+                    cancellationToken: token);
+            }
+            catch
+            {
+                TryCleanupStagedManagerUpdate(stagedPath);
+                throw;
+            }
 
             Log($"Запущено обновление ZapretManager до {info.LatestVersion}.");
             ShutdownRequested?.Invoke();
@@ -237,8 +256,38 @@ internal sealed partial class DesktopSession
         throw new ArgumentException("Недопустимая операция для ZapretManager.");
     }
 
+    private void TryCleanupStagedManagerUpdate(string stagedPath)
+    {
+        try
+        {
+            var stagingDir = Path.GetDirectoryName(stagedPath);
+            var updateDir = AppDataPaths.GetManagerUpdateDirectory(isolated ? settingsService.SettingsDirectory : null);
+            if (!string.IsNullOrWhiteSpace(stagingDir) &&
+                StorageCleanupService.IsWithinDirectory(stagingDir, updateDir))
+            {
+                StorageCleanupService.TryDeleteDirectoryWithin(stagingDir, updateDir);
+            }
+            else if (File.Exists(stagedPath))
+            {
+                File.Delete(stagedPath);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private async Task UninstallZapretManagerAsync(string currentExecutable, CancellationToken token)
     {
+        if (PrepareForShutdownAsync is not null)
+        {
+            var readyToExit = await PrepareForShutdownAsync("uninstall", token);
+            if (!readyToExit)
+            {
+                throw new OperationCanceledException("Удаление отменено: не удалось завершить сохранение настроек или выход не подтверждён.");
+            }
+        }
+
         try
         {
             new StartupRegistrationService().SetEnabled(false);

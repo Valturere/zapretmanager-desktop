@@ -75,6 +75,8 @@ public partial class DesktopWindow : Window
     private bool _quit;
     private bool _exitConfirmed;
     private bool _shutdownForUpdate;
+    private bool _pendingConfirmedShutdown;
+    private TaskCompletionSource<bool>? _shutdownPrepTcs;
     private bool _switchingToLegacy;
     private bool _light;
     private bool _needsRuntime;
@@ -90,11 +92,15 @@ public partial class DesktopWindow : Window
             isolatedDirectory is not null);
         _session.Changed += SendSnapshot;
         _session.IsWindowVisibleProvider = () => IsVisible;
-        _session.ShutdownRequested += () => Dispatcher.Invoke(() =>
+        _session.PrepareForShutdownAsync = PrepareForShutdownFromHostAsync;
+        _session.ShutdownRequested += () => _ = Dispatcher.BeginInvoke(() =>
         {
-            _shutdownForUpdate = true;
-            _quit = true;
-            Close();
+            if (_activeOperation is not null)
+            {
+                _pendingConfirmedShutdown = true;
+                return;
+            }
+            CompleteConfirmedShutdown();
         });
         _session.Initialize(updateAck?.TransactionId);
         if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && isolatedDirectory is null)
@@ -416,6 +422,17 @@ public partial class DesktopWindow : Window
                     {
                         _page = page.GetString()!;
                     }
+                    if (_shutdownPrepTcs is { } prepTcs)
+                    {
+                        _shutdownPrepTcs = null;
+                        if (!allow)
+                        {
+                            _quit = false;
+                            _shutdownForUpdate = false;
+                        }
+                        prepTcs.TrySetResult(allow);
+                        break;
+                    }
                     if (!allow)
                     {
                         if (_releaseMode != "hide")
@@ -488,7 +505,8 @@ public partial class DesktopWindow : Window
             Send(web, new Response("response", id, stopped, null, stopped ? null : "Проверка не запущена."));
             return;
         }
-        var serializedSettings = operation is "saveGeneral" or "saveTelegram" or "dismissRestart";
+        var allowDuringShutdownPrep = _shutdownPrepTcs is not null && operation == "saveNetwork";
+        var serializedSettings = operation is "saveGeneral" or "saveTelegram" or "dismissRestart" || allowDuringShutdownPrep;
         var nonBlocking = serializedSettings || operation is
             "loadZapretReleases" or "readList" or "openList" or "readListChunk" or "checkListStatus" or
             "openListInNotepad" or "beginSaveList" or "appendSaveListChunk" or "readTelegramLog" or
@@ -572,6 +590,11 @@ public partial class DesktopWindow : Window
                 _session.Operation = null;
                 _session.RefreshRuntime();
                 SendSnapshot();
+                if (_pendingConfirmedShutdown)
+                {
+                    _pendingConfirmedShutdown = false;
+                    _ = Dispatcher.BeginInvoke(CompleteConfirmedShutdown);
+                }
             }
         }
     }
@@ -609,6 +632,54 @@ public partial class DesktopWindow : Window
     {
         if (ReferenceEquals(web, _browser?.CoreWebView2))
             web.PostWebMessageAsJson(JsonSerializer.Serialize(value, DesktopSession.Json));
+    }
+
+    private async Task<bool> PrepareForShutdownFromHostAsync(string reason, CancellationToken token)
+    {
+        var prepTask = await Dispatcher.InvokeAsync(() =>
+        {
+            if (_closing) return Task.FromResult(false);
+            if (!_ready || _browser?.CoreWebView2 is null)
+            {
+                return Task.FromResult(true);
+            }
+
+            if (_shutdownPrepTcs is not null)
+            {
+                return _shutdownPrepTcs.Task;
+            }
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _shutdownPrepTcs = tcs;
+            RequestRelease("shutdown");
+            return tcs.Task;
+        });
+
+        using var reg = token.Register(() =>
+        {
+            var pending = Interlocked.Exchange(ref _shutdownPrepTcs, null);
+            pending?.TrySetResult(false);
+        });
+
+        var approved = await prepTask;
+        if (!approved)
+        {
+            return false;
+        }
+
+        // Wait for any serialized settings persistence in C# to finish flushing to disk before capturing state.
+        await _settingsRequestGate.WaitAsync(token);
+        _settingsRequestGate.Release();
+        return true;
+    }
+
+    private void CompleteConfirmedShutdown()
+    {
+        if (_closing) return;
+        _shutdownForUpdate = true;
+        _exitConfirmed = true;
+        _quit = true;
+        Close();
     }
 
     private bool HasBlockingNonSaveOperation =>
@@ -655,6 +726,12 @@ public partial class DesktopWindow : Window
             }
             if (_releaseMode == "shutdown")
             {
+                if (_shutdownPrepTcs is { } prepTcs)
+                {
+                    _shutdownPrepTcs = null;
+                    prepTcs.TrySetResult(false);
+                    return;
+                }
                 _exitConfirmed = true;
                 _quit = true;
                 Close();
@@ -879,6 +956,7 @@ public partial class DesktopWindow : Window
         _bootUpdateTimer.Stop();
         _releaseTimer?.Stop();
         _releaseTimer = null;
+        Interlocked.Exchange(ref _shutdownPrepTcs, null)?.TrySetResult(false);
         _shutdown.Cancel();
         _shutdown.Dispose();
         foreach (var cancellation in _requests.Values.ToArray()) cancellation.Cancel();

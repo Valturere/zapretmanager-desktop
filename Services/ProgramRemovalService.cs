@@ -144,15 +144,24 @@ function Invoke-Safe {
 function Wait-ForProcessExit {
     param([int]$ProcessId)
 
+    if ($ProcessId -le 0) {
+        return $true
+    }
+
     for ($i = 0; $i -lt 160; $i++) {
         try {
-            Get-Process -Id $ProcessId -ErrorAction Stop | Out-Null
+            $proc = Get-Process -Id $ProcessId -ErrorAction Stop
+            if ($proc.HasExited) {
+                return $true
+            }
             Start-Sleep -Milliseconds 500
         }
         catch {
-            return
+            return $true
         }
     }
+
+    return $false
 }
 
 function Remove-PathWithRetry {
@@ -260,7 +269,9 @@ function Try-RemoveExtraPath {
     }
 }
 
-Wait-ForProcessExit -ProcessId $CurrentProcessId
+if (-not (Wait-ForProcessExit -ProcessId $CurrentProcessId)) {
+    exit 0
+}
 Start-Sleep -Milliseconds 350
 
 if (-not [string]::IsNullOrWhiteSpace($ServiceName)) {

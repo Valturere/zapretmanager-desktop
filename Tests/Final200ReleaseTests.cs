@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -384,7 +387,245 @@ public sealed class Final200ReleaseTests : IDisposable
         Assert.DoesNotContain("FrameFlow", notices, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task ManagerSelfUpdate_AbortsCleanlyBeforeLaunchingUpdater_WhenPrepareForShutdownReturnsFalse()
+    {
+        var (session, _, appData) = CreateTestSessionWithInstallationAndAppData();
+        var prevEnv = Environment.GetEnvironmentVariable(AppDataPaths.AppDataOverrideEnvironmentVariable);
+        Environment.SetEnvironmentVariable(AppDataPaths.AppDataOverrideEnvironmentVariable, appData);
+        try
+        {
+            var candidateExe = Environment.ProcessPath!;
+            var candidateBytes = await File.ReadAllBytesAsync(candidateExe);
+            var candidateSha = "sha256:" + Convert.ToHexString(SHA256.HashData(candidateBytes)).ToLowerInvariant();
+            var candidateVersion = PortableExecutableValidator.ReadProductOrFileVersion(candidateExe) ?? "99.0.0";
+
+            using var server = StartLocalBinaryServer(candidateBytes, "/ZapretManager.exe");
+            var shutdownInvoked = false;
+            var prepCalledWith = string.Empty;
+
+            session.ManagerUpdateFetcher = (_, _) => Task.FromResult(new ManagerUpdateInfo
+            {
+                CurrentVersion = "1.0.0",
+                LatestVersion = candidateVersion,
+                IsUpdateAvailable = true,
+                DownloadUrl = server.Url,
+                DownloadDigest = candidateSha,
+                AssetFileName = "ZapretManager.exe"
+            });
+            session.PrepareForShutdownAsync = (reason, _) =>
+            {
+                prepCalledWith = reason;
+                return Task.FromResult(false);
+            };
+            session.ShutdownRequested += () => shutdownInvoked = true;
+
+            var payload = JsonSerializer.SerializeToElement(new { id = "manager", action = "update" });
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                session.ExecuteAsync("component", payload, CancellationToken.None));
+
+            Assert.Equal("selfUpdate", prepCalledWith);
+            Assert.False(shutdownInvoked);
+
+            var updateDir = AppDataPaths.GetManagerUpdateDirectory(appData);
+            if (Directory.Exists(updateDir))
+            {
+                Assert.Empty(Directory.GetFiles(updateDir, "tx-*.json"));
+                Assert.Empty(Directory.GetFiles(updateDir, "apply-manager-update-*.ps1"));
+                Assert.Empty(Directory.GetDirectories(updateDir, "staging-*"));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(AppDataPaths.AppDataOverrideEnvironmentVariable, prevEnv);
+        }
+    }
+
+    [Fact]
+    public async Task ManagerUninstall_AbortsCleanlyBeforeDestructiveActions_WhenPrepareForShutdownReturnsFalse()
+    {
+        var (session, installRoot, _) = CreateTestSessionWithInstallationAndAppData();
+        var shutdownInvoked = false;
+        var prepCalledWith = string.Empty;
+
+        session.PrepareForShutdownAsync = (reason, _) =>
+        {
+            prepCalledWith = reason;
+            return Task.FromResult(false);
+        };
+        session.ShutdownRequested += () => shutdownInvoked = true;
+
+        var payload = JsonSerializer.SerializeToElement(new { id = "manager", action = "remove" });
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            session.ExecuteAsync("component", payload, CancellationToken.None));
+
+        Assert.Equal("uninstall", prepCalledWith);
+        Assert.False(shutdownInvoked);
+        Assert.True(Directory.Exists(installRoot));
+        Assert.True(File.Exists(Path.Combine(installRoot, "service.bat")));
+    }
+
+    [Fact]
+    public async Task ManagerUpdaterScript_AbortsSafelyBeforeServiceOrFileChanges_WhenMainProcessDoesNotExit()
+    {
+        var dir = Path.Combine(_root, "updater-timeout");
+        var stagingDir = Path.Combine(dir, "staging-test");
+        Directory.CreateDirectory(stagingDir);
+
+        var targetExe = Path.Combine(dir, "ZapretManager.exe");
+        var backupExe = targetExe + ".old";
+        var sourceExe = Path.Combine(stagingDir, "ZapretManager.exe");
+        var ackPath = Path.Combine(dir, "ack-timeout.json");
+        var txPath = Path.Combine(dir, "tx-timeout.json");
+        var failedPath = Path.Combine(dir, "tx-timeout.failed.json");
+        var logPath = Path.Combine(dir, "manager-update.log");
+        var scriptPath = Path.Combine(dir, "apply-manager-update-timeout.ps1");
+
+        var originalPe = CreateMinimalValidPe64();
+        var candidatePe = CreateMinimalValidPe64();
+        candidatePe[120] = 0x77;
+        File.WriteAllBytes(targetExe, originalPe);
+        File.WriteAllBytes(sourceExe, candidatePe);
+
+        File.WriteAllText(txPath, JsonSerializer.Serialize(new
+        {
+            transactionId = "tx-timeout",
+            expectedVersion = "2.0.1",
+            targetExecutablePath = targetExe,
+            backupExecutablePath = backupExe,
+            phase = "Prepared"
+        }));
+
+        await File.WriteAllTextAsync(scriptPath, ManagerUpdateService.BuildUpdateScriptContent(), new UTF8Encoding(true));
+
+        // Spawn a benign process that stays alive longer than ProcessExitTimeoutSeconds=2.
+        using var aliveProcess = Process.Start(new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = "-NoProfile -Command \"Start-Sleep -Seconds 30\"",
+            UseShellExecute = false,
+            CreateNoWindow = true
+        })!;
+
+        try
+        {
+            using var updaterProc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments =
+                    $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" " +
+                    $"-CurrentProcessId {aliveProcess.Id} " +
+                    "-TransactionId \"tx-timeout\" " +
+                    "-ExpectedVersion \"2.0.1\" " +
+                    $" -SourcePath \"{sourceExe}\" " +
+                    $" -TargetPath \"{targetExe}\" " +
+                    $" -BackupPath \"{backupExe}\" " +
+                    $" -AckPath \"{ackPath}\" " +
+                    $" -TransactionFilePath \"{txPath}\" " +
+                    $" -StagingDir \"{stagingDir}\" " +
+                    $" -LogPath \"{logPath}\" " +
+                    "-HostedServiceName \"ZapretTestServiceDoesNotExist\" " +
+                    "-ServiceBelongsFlag 1 " +
+                    "-ServiceWasRunningFlag 1 " +
+                    "-ProcessExitTimeoutSeconds 2 " +
+                    "-AckTimeoutSeconds 5",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!;
+
+            var exited = updaterProc.WaitForExit(15000);
+            Assert.True(exited, "Updater script must abort promptly after ProcessExitTimeoutSeconds.");
+
+            // Alive main process was NOT force-killed.
+            Assert.False(aliveProcess.HasExited);
+
+            // Target EXE was NOT modified and NO backup .old was created.
+            Assert.Equal(originalPe, File.ReadAllBytes(targetExe));
+            Assert.False(File.Exists(backupExe));
+
+            // Transaction journal moved cleanly to failed diagnostic record without stopping service.
+            Assert.False(File.Exists(txPath));
+            Assert.True(File.Exists(failedPath));
+            using var failedDoc = JsonDocument.Parse(File.ReadAllText(failedPath));
+            Assert.Equal("AbortedProcessRunning", failedDoc.RootElement.GetProperty("rollbackOutcome").GetString());
+            Assert.False(failedDoc.RootElement.GetProperty("serviceStoppedByUpdater").GetBoolean());
+            Assert.False(failedDoc.RootElement.GetProperty("targetMovedToBackup").GetBoolean());
+            Assert.False(failedDoc.RootElement.GetProperty("candidateInstalled").GetBoolean());
+            Assert.False(Directory.Exists(stagingDir));
+        }
+        finally
+        {
+            try { if (!aliveProcess.HasExited) aliveProcess.Kill(entireProcessTree: true); } catch { }
+        }
+    }
+
+    private static byte[] CreateMinimalValidPe64()
+    {
+        var bytes = new byte[512];
+        bytes[0] = (byte)'M';
+        bytes[1] = (byte)'Z';
+        BitConverter.GetBytes(0x80).CopyTo(bytes, 0x3C);
+        bytes[0x80] = (byte)'P';
+        bytes[0x81] = (byte)'E';
+        bytes[0x82] = 0;
+        bytes[0x83] = 0;
+        BitConverter.GetBytes((ushort)0x8664).CopyTo(bytes, 0x84); // IMAGE_FILE_MACHINE_AMD64
+        return bytes;
+    }
+
+    private static LocalBinaryServer StartLocalBinaryServer(byte[] payload, string path)
+    {
+        using var tcp = new TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        var port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+
+        var prefix = $"http://127.0.0.1:{port}/";
+        var listener = new HttpListener();
+        listener.Prefixes.Add(prefix);
+        listener.Start();
+        var cts = new CancellationTokenSource();
+        var task = Task.Run(async () =>
+        {
+            while (!cts.Token.IsCancellationRequested)
+            {
+                try
+                {
+                    var ctx = await listener.GetContextAsync().WaitAsync(cts.Token);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentLength64 = payload.LongLength;
+                    await ctx.Response.OutputStream.WriteAsync(payload, cts.Token);
+                    ctx.Response.Close();
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        });
+        return new LocalBinaryServer(listener, cts, task, prefix.TrimEnd('/') + path);
+    }
+
+    private sealed class LocalBinaryServer(HttpListener listener, CancellationTokenSource cts, Task task, string url) : IDisposable
+    {
+        public string Url { get; } = url;
+        public void Dispose()
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { listener.Close(); } catch { }
+            try { task.Wait(1000); } catch { }
+            cts.Dispose();
+        }
+    }
+
     private (DesktopSession Session, string InstallRoot) CreateTestSessionWithInstallation()
+    {
+        var (session, installRoot, _) = CreateTestSessionWithInstallationAndAppData();
+        return (session, installRoot);
+    }
+
+    private (DesktopSession Session, string InstallRoot, string AppData) CreateTestSessionWithInstallationAndAppData()
     {
         var appData = Path.Combine(_root, "appdata");
         var installRoot = Path.Combine(_root, "zapret-2.0.0");
@@ -414,6 +655,6 @@ public sealed class Final200ReleaseTests : IDisposable
 
         var session = new DesktopSession(settingsService, isolated: false);
         session.Initialize();
-        return (session, installRoot);
+        return (session, installRoot, appData);
     }
 }
