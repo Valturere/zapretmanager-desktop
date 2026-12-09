@@ -48,6 +48,7 @@ export interface LicensesResponse {
 export interface OpenedListDocument {
   supported: boolean;
   tooLarge: boolean;
+  unsupportedEncoding?: boolean;
   revision: string;
   byteLength: number;
   encoding: string;
@@ -104,6 +105,7 @@ export interface Operations {
   openFolder: { id: ComponentId };
   saveNetwork: NetworkSettings;
   saveGeneral: GeneralSettingsPatch;
+  dismissRestart: { target: 'network' | 'telegram' };
   saveList: { id: ListId; value: string; original?: string; revision?: string };
   maintenance: { tool: MaintenanceTool };
 }
@@ -137,7 +139,8 @@ type HostMessage =
   | { type: 'appearance'; theme: 'dark' | 'light' }
   | { type: 'ready' }
   | { type: 'connect' }
-  | { type: 'releaseResponse'; request: number; resume?: PreviewResume; page?: Page }
+  | { type: 'releaseAwaitUser'; request: number }
+  | { type: 'releaseResponse'; request: number; mode?: 'hide' | 'exit' | 'shutdown'; allow?: boolean; resume?: PreviewResume; page?: Page }
   | { type: 'openLink'; id: LinkId }
   | { type: 'request'; id: string; request: BackendRequest
       | { operation: 'loadZapretReleases'; payload: ReleaseQuery }

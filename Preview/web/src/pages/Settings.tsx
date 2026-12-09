@@ -1,5 +1,6 @@
 import { ArrowUpRight, CircleHelp, FileText, Github, Zap } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useAutosaveCoordinator } from '../autosave';
 import type { LicensesResponse } from '../contract';
 import { sendToHost } from '../contract';
 import type { GeneralSettings, GeneralSettingsPatch, LinkId, Theme } from '../model';
@@ -168,96 +169,69 @@ export function Settings() {
   const ctx = useWorkspace();
   const { state, dispatch } = ctx;
   const [optimistic, setOptimistic] = useState<GeneralSettingsPatch>({});
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [failedPatch, setFailedPatch] = useState<GeneralSettingsPatch | null>(null);
-  const queuedPatchRef = useRef<GeneralSettingsPatch>({});
-  const inFlightRef = useRef(false);
-  const mountedRef = useRef(true);
-  const activePromiseRef = useRef<Promise<void>>(Promise.resolve());
 
+  const persistPatch = useCallback(async (patch: GeneralSettingsPatch) => {
+    if (ctx.preview || !ctx.invoke) {
+      dispatch({ operation: 'saveGeneral', payload: patch });
+      return;
+    }
+    await ctx.invoke({ operation: 'saveGeneral', payload: patch });
+  }, [ctx, dispatch]);
+
+  const mergeGeneralPatches = useCallback(
+    (queued: GeneralSettingsPatch, incoming: GeneralSettingsPatch): GeneralSettingsPatch => ({ ...queued, ...incoming }),
+    [],
+  );
+
+  const autosave = useAutosaveCoordinator<GeneralSettingsPatch>(persistPatch, false, {
+    merge: mergeGeneralPatches,
+  });
+
+  // Drop optimistic overrides once all queued general setting writes are confirmed by backend snapshot.
   useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
+    if (!autosave.hasPendingChanges() && Object.keys(optimistic).length > 0) {
+      setOptimistic({});
+    }
+  }, [state.general, autosave, optimistic]);
 
   const view: GeneralSettings = { ...state.general, ...optimistic };
 
-  const drainQueue = useCallback(async () => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    try {
-      while (Object.keys(queuedPatchRef.current).length > 0) {
-        const patch = queuedPatchRef.current;
-        queuedPatchRef.current = {};
-        try {
-          if (ctx.preview || !ctx.invoke) {
-            dispatch({ operation: 'saveGeneral', payload: patch });
-          } else {
-            await ctx.invoke({ operation: 'saveGeneral', payload: patch });
-          }
-          if (mountedRef.current) {
-            setSaveError(null);
-            setFailedPatch(null);
-            setOptimistic(current => {
-              const next = { ...current };
-              for (const key of Object.keys(patch) as (keyof GeneralSettings)[]) {
-                if (next[key] === patch[key]) delete next[key];
-              }
-              return next;
-            });
-          }
-        } catch (err) {
-          const message = err instanceof Error ? err.message : 'Не удалось сохранить настройки.';
-          if (mountedRef.current) {
-            setSaveError(message);
-            setFailedPatch(patch);
-            setOptimistic(current => {
-              const next = { ...current };
-              for (const key of Object.keys(patch) as (keyof GeneralSettings)[]) {
-                if (next[key] === patch[key]) delete next[key];
-              }
-              return next;
-            });
-          }
-        }
-      }
-    } finally {
-      inFlightRef.current = false;
-    }
-  }, [ctx, dispatch]);
+  const flushController = useMemo(() => ({
+    flush: () => autosave.flush(),
+    retry: () => autosave.retryAsync(),
+    discard: () => {
+      autosave.discard();
+      setOptimistic({});
+    },
+  }), [autosave]);
 
   useEffect(() => {
     ctx.registerDirty(false);
-    ctx.registerFlush(async () => { await activePromiseRef.current; });
+    ctx.registerFlush(flushController);
     return () => { ctx.registerFlush(null); };
-  }, [ctx]);
+  }, [ctx, flushController]);
 
   function updateField<K extends keyof GeneralSettings>(field: K, value: GeneralSettings[K]) {
-    setSaveError(null);
-    setFailedPatch(null);
     setOptimistic(current => ({ ...current, [field]: value }));
-    queuedPatchRef.current = { ...queuedPatchRef.current, [field]: value };
-    activePromiseRef.current = drainQueue();
+    autosave.enqueue({ [field]: value } as GeneralSettingsPatch);
   }
 
-  function retryFailed() {
-    if (!failedPatch) return;
-    const retryPatch = failedPatch;
-    setFailedPatch(null);
-    setSaveError(null);
-    setOptimistic(current => ({ ...current, ...retryPatch }));
-    queuedPatchRef.current = { ...queuedPatchRef.current, ...retryPatch };
-    activePromiseRef.current = drainQueue();
+  function revertFailed() {
+    autosave.discard();
+    setOptimistic({});
   }
 
   return <div className="page settings-page">
     <PageHeader title="Настройки" description="Оформление, поведение окна и параметры обновлений.">
       <Button icon={CircleHelp} onClick={() => about(ctx)}>О программе</Button>
     </PageHeader>
-    {saveError && <Callout tone="error">
+    {autosave.state.error && <Callout tone="error">
       <strong>Не удалось сохранить настройки</strong>
-      <p>{saveError}</p>
-      {failedPatch && <Button kind="quiet" onClick={retryFailed}>Повторить</Button>}
+      <p>{autosave.state.error}</p>
+      <div className="actions" style={{ marginTop: 6 }}>
+        <Button kind="quiet" onClick={autosave.state.retry}>Повторить</Button>
+        <Button kind="quiet" onClick={revertFailed}>Вернуть сохранённые</Button>
+      </div>
     </Callout>}
     <Section title="Оформление">
       <Setting label="Тема" hint="Сохраняется и применяется сразу.">

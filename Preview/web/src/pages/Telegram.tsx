@@ -1,6 +1,7 @@
 import { ArrowDownToLine, BookOpen, Copy, Eye, EyeOff, FileText, FolderOpen, Play, RotateCw, Send, Square, WandSparkles } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAutosaveCoordinator } from '../autosave';
+import { shallowEqualRecord } from '../autosave-core';
 import type { CloudflareTestResponse, RestartRequiredResponse } from '../contract';
 import { sendToHost } from '../contract';
 import { telegramDefaults } from '../demo';
@@ -65,7 +66,11 @@ export function Telegram() {
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [showSecret, setShowSecret] = useState(false);
   const [restartNeeded, setRestartNeeded] = useState(false);
+  const draftRef = useRef<TelegramSettings>(state.telegram);
+  draftRef.current = draft;
   const lastSavedRef = useRef<TelegramSettings>(state.telegram);
+  const latestBackendRef = useRef<TelegramSettings>(state.telegram);
+  latestBackendRef.current = state.telegram;
 
   const installed = state.components.telegram.installed;
   const running = state.telegramRunning;
@@ -91,13 +96,11 @@ export function Telegram() {
   const autosave = useAutosaveCoordinator<TelegramSettings>(persistTelegram, false);
 
   useEffect(() => {
-    const prev = lastSavedRef.current;
-    const same = (Object.keys(prev) as (keyof TelegramSettings)[]).every(k => prev[k] === state.telegram[k]);
-    if (!same) {
+    if (autosave.shouldAdoptSnapshot(state.telegram, draftRef.current, lastSavedRef.current, shallowEqualRecord)) {
       lastSavedRef.current = state.telegram;
       setDraft(state.telegram);
     }
-  }, [state.telegram]);
+  }, [state.telegram, autosave]);
 
   const validation = validateTelegram(draft);
   const hasInvalidDraft = (!!installed || ctx.preview) && !validation.valid &&
@@ -108,10 +111,21 @@ export function Telegram() {
     return () => ctx.registerDirty(false);
   }, [hasInvalidDraft, ctx]);
 
+  const flushController = useMemo(() => ({
+    flush: () => autosave.flush(),
+    retry: () => autosave.retryAsync(),
+    discard: () => {
+      autosave.discard();
+      lastSavedRef.current = latestBackendRef.current;
+      setDraft(latestBackendRef.current);
+      setTouched({});
+    },
+  }), [autosave]);
+
   useEffect(() => {
-    ctx.registerFlush(autosave.flush);
+    ctx.registerFlush(flushController);
     return () => ctx.registerFlush(null);
-  }, [autosave.flush, ctx]);
+  }, [flushController, ctx]);
 
   const h2Disabled = !draft.cloudflare || draft.noSecure || (!ctx.preview && draft.forceTestDc);
   const host = ['0.0.0.0', '::', '[::]'].includes(state.telegram.host) ? '127.0.0.1' : state.telegram.host;
@@ -128,7 +142,7 @@ export function Telegram() {
     if (allowWhenUninstalled || validateTelegram(next).valid) {
       autosave.enqueue(next);
     } else {
-      autosave.cancelScheduled();
+      autosave.recordInvalid();
     }
   }
 
@@ -139,7 +153,7 @@ export function Telegram() {
     if (validateTelegram(next).valid) {
       autosave.schedule(next, 650);
     } else {
-      autosave.cancelScheduled();
+      autosave.recordInvalid();
     }
   }
 
@@ -226,12 +240,15 @@ export function Telegram() {
           </> : <Button icon={Play} kind="primary" disabled={operation} onClick={() => proxyAction('start')}>Запустить</Button>}
       </div>
     </div>
-    {restartNeeded && running && <Callout tone="warn">
+    {(restartNeeded || Boolean(state.telegramRestartRequired)) && running && <Callout tone="warn">
       <strong>Настройки TG WS Proxy сохранены</strong>
       <p>Чтобы изменения вступили в силу, перезапустите работающий прокси.</p>
       <div className="actions" style={{ marginTop: 6 }}>
         <Button kind="primary" icon={RotateCw} disabled={operation} onClick={() => proxyAction('restart')}>Перезапустить прокси</Button>
-        <Button kind="quiet" onClick={() => setRestartNeeded(false)}>Позже</Button>
+        <Button kind="quiet" onClick={() => {
+          setRestartNeeded(false);
+          if (!ctx.preview) dispatch({ operation: 'dismissRestart', payload: { target: 'telegram' } });
+        }}>Позже</Button>
       </div>
     </Callout>}
     {autosave.state.error && <Callout tone="error">
@@ -239,7 +256,7 @@ export function Telegram() {
       <p>{autosave.state.error}</p>
       <div className="actions" style={{ marginTop: 6 }}>
         <Button kind="quiet" onClick={autosave.state.retry}>Повторить</Button>
-        <Button kind="quiet" onClick={() => { autosave.state.clearError(); setDraft(state.telegram); setTouched({}); }}>Вернуть сохранённые</Button>
+        <Button kind="quiet" onClick={() => { autosave.discard(); lastSavedRef.current = state.telegram; setDraft(state.telegram); setTouched({}); }}>Вернуть сохранённые</Button>
       </div>
     </Callout>}
     <Section title="Подключение" hint="Изменения сохраняются автоматически после проверки.">

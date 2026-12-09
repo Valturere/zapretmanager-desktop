@@ -215,6 +215,8 @@ export interface Snapshot {
   targetGroups?: TargetGroupOption[];
   telegram: TelegramSettings;
   network: NetworkSettings;
+  networkRestartRequired?: boolean;
+  telegramRestartRequired?: boolean;
   general: GeneralSettings;
   lists: Record<ListId, string>;
   fakeCandidates?: string[];

@@ -1,5 +1,6 @@
 import { Copy } from 'lucide-react';
 import { createContext, useContext, useLayoutEffect, useState } from 'react';
+import type { FlushController } from './autosave-core';
 import type { BackendRequest, WorkspaceAdapter } from './contract';
 import type { Page, Snapshot, Tone } from './model';
 import type { DialogSpec } from './ui/Dialog';
@@ -23,7 +24,7 @@ export interface Workspace {
   dialog: (spec: DialogSpec) => void;
   notify: (text: string, tone?: Tone) => void;
   registerDirty: (dirty: boolean) => void;
-  registerFlush: (flush: (() => Promise<void>) | null) => void;
+  registerFlush: (controller: FlushController | null) => void;
 }
 
 export const WorkspaceContext = createContext<Workspace | null>(null);

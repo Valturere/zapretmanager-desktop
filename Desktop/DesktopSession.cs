@@ -60,6 +60,8 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private NoticeMessage? _lastNotice;
     private string? _flowsealRecoveryError;
     private string? _flowsealRecoveryDetails;
+    private bool _networkRestartRequired;
+    private bool _telegramRestartRequired;
 
     internal Func<WindowsBootSession>? BootSessionProvider { get; set; }
     internal Func<DateTimeOffset>? UtcNowProvider { get; set; }
@@ -299,11 +301,15 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             incompatibilityReason: managerEntry?.IncompatibilityReason,
             isStale: managerEntry?.IsStale(nowUtc, UpdateStateCacheService.StaleThreshold) == true);
 
+        var telegramRunningNow = executable is not null && telegramService.IsRunning(executable);
+        if (!running) _networkRestartRequired = false;
+        if (!telegramRunningNow) _telegramRestartRequired = false;
+
         return new
         {
             zapret = runState,
             service = serviceOwned,
-            telegramRunning = executable is not null && telegramService.IsRunning(executable),
+            telegramRunning = telegramRunningNow,
             activeProfile = _selected ?? string.Empty,
             runningProfile = ResolveDisplayedRunningProfile(installation, serviceOwned, running),
             hidden = installation?.Profiles.Where(profile => _settings.HiddenConfigPaths.Contains(profile.FilePath, StringComparer.OrdinalIgnoreCase))
@@ -370,6 +376,8 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 checkUpdates = _settings.TgWsProxyAutoCheckUpdatesEnabled
             },
             network = ReadNetwork(),
+            networkRestartRequired = _networkRestartRequired && running,
+            telegramRestartRequired = _telegramRestartRequired && telegramRunningNow,
             general = new GeneralSettings(
                 theme,
                 _settings.StartWithWindowsEnabled,
@@ -433,6 +441,9 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 break;
             case "saveGeneral":
                 result = SaveGeneral(Read<GeneralSettingsPatch>(payload));
+                break;
+            case "dismissRestart":
+                DismissRestartBanner(Read<DismissRestartRequest>(payload));
                 break;
             case "saveNetwork":
                 result = await SaveNetworkAsync(Read<NetworkSettings>(payload), token);
@@ -1101,6 +1112,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         await _processes.StartAsync(installation, profile, silentMode: true, token);
         await _processes.WaitForStateAsync(installation, true, token);
         _activeManualProfileFileName = profile.FileName;
+        _networkRestartRequired = false;
         _settings.LastStartedConfigPath = profile.FilePath;
         Select(profile);
         Log($"Запущен профиль «{profile.Name}».");
@@ -1123,6 +1135,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         }
         await _processes.WaitForStateAsync(installation, false, token);
         _activeManualProfileFileName = null;
+        _networkRestartRequired = false;
         Log("Профиль Zapret остановлен.");
     }
 
@@ -1145,6 +1158,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
 
         if (snapshot.RuntimeMode == ZapretRuntimeMode.Stopped)
         {
+            _networkRestartRequired = false;
             PushNotice("Zapret остановлен — перезапуск не требуется.", "muted");
             return;
         }
@@ -1155,6 +1169,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             await _processes.WaitForStateAsync(installation, false, token);
             await _services.StartAsync();
             await _processes.WaitForStateAsync(installation, true, token);
+            _networkRestartRequired = false;
             Log("Служба Zapret перезапущена с новыми настройками.");
             PushNotice("Служба Zapret перезапущена. Настройки применены.", "ok");
             return;
@@ -1168,6 +1183,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         await _processes.StartAsync(installation, runningProfile, silentMode: true, token);
         await _processes.WaitForStateAsync(installation, true, token);
         _activeManualProfileFileName = runningProfile.FileName;
+        _networkRestartRequired = false;
         Log($"Профиль «{runningProfile.Name}» перезапущен с новыми настройками.");
         PushNotice($"Профиль «{runningProfile.Name}» перезапущен. Настройки применены.", "ok");
     }
@@ -1885,6 +1901,21 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
 
     internal sealed record ComponentComparison(bool UpdateAvailable, string Status, string? Error, bool IsStale = false);
 
+    private void DismissRestartBanner(DismissRestartRequest request)
+    {
+        if (string.Equals(request.Target, "network", StringComparison.Ordinal))
+        {
+            _networkRestartRequired = false;
+        }
+        else if (string.Equals(request.Target, "telegram", StringComparison.Ordinal))
+        {
+            _telegramRestartRequired = false;
+        }
+    }
+
+    internal void MarkNetworkRestartPendingForTests(bool pending) => _networkRestartRequired = pending;
+
+    private sealed record DismissRestartRequest([property: JsonRequired] string Target);
     private sealed record FolderRequest([property: JsonRequired] string Id);
     private sealed record Component(
         string? Installed,

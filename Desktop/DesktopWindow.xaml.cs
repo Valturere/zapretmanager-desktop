@@ -70,8 +70,11 @@ public partial class DesktopWindow : Window
     private bool _ready;
     private bool _connected;
     private bool _releasePending;
+    private string _releaseMode = "hide";
     private bool _closing;
     private bool _quit;
+    private bool _exitConfirmed;
+    private bool _shutdownForUpdate;
     private bool _switchingToLegacy;
     private bool _light;
     private bool _needsRuntime;
@@ -89,6 +92,7 @@ public partial class DesktopWindow : Window
         _session.IsWindowVisibleProvider = () => IsVisible;
         _session.ShutdownRequested += () => Dispatcher.Invoke(() =>
         {
+            _shutdownForUpdate = true;
             _quit = true;
             Close();
         });
@@ -139,7 +143,7 @@ public partial class DesktopWindow : Window
         StateChanged += (_, _) =>
         {
             MaximizeButton.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
-            if (WindowState == WindowState.Minimized && _session.MinimizeToTray) RequestHide();
+            if (WindowState == WindowState.Minimized && _session.MinimizeToTray) RequestRelease("hide");
         };
     }
 
@@ -393,16 +397,50 @@ public partial class DesktopWindow : Window
                                        theme.ValueKind == JsonValueKind.String:
                     if (theme.GetString() is "light" or "dark") SetTheme(theme.GetString() == "light");
                     break;
+                case "releaseAwaitUser" when _releasePending && data.TryGetProperty("request", out var awaitId) &&
+                                             awaitId.ValueKind == JsonValueKind.Number && awaitId.TryGetInt32(out var awaitNum) && awaitNum == _releaseId:
+                    _releaseTimer?.Stop();
+                    _releaseTimer = null;
+                    _ = Dispatcher.BeginInvoke(BringToFront);
+                    break;
                 case "releaseResponse" when _releasePending && data.TryGetProperty("request", out var id) &&
                                             id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var number) && number == _releaseId:
                     _releasePending = false;
                     _releaseTimer?.Stop();
                     _releaseTimer = null;
+                    var allow = data.TryGetProperty("allow", out var allowProp)
+                        ? allowProp.ValueKind == JsonValueKind.True
+                        : data.TryGetProperty("page", out _);
                     if (data.TryGetProperty("page", out var page) && page.ValueKind == JsonValueKind.String &&
                         Pages.Contains(page.GetString()!))
                     {
                         _page = page.GetString()!;
+                    }
+                    if (!allow)
+                    {
+                        if (_releaseMode != "hide")
+                        {
+                            _quit = false;
+                            _shutdownForUpdate = false;
+                        }
+                        if (WindowState == WindowState.Minimized)
+                        {
+                            _ = Dispatcher.BeginInvoke(() =>
+                            {
+                                SystemCommands.RestoreWindow(this);
+                                Activate();
+                            });
+                        }
+                    }
+                    else if (_releaseMode == "hide")
+                    {
                         _ = Dispatcher.BeginInvoke(HideAndRelease);
+                    }
+                    else
+                    {
+                        _exitConfirmed = true;
+                        _quit = true;
+                        _ = Dispatcher.BeginInvoke(Close);
                     }
                     break;
                 case "openLink" when _ready && data.TryGetProperty("id", out var link) &&
@@ -450,7 +488,7 @@ public partial class DesktopWindow : Window
             Send(web, new Response("response", id, stopped, null, stopped ? null : "Проверка не запущена."));
             return;
         }
-        var serializedSettings = operation is "saveGeneral" or "saveTelegram";
+        var serializedSettings = operation is "saveGeneral" or "saveTelegram" or "dismissRestart";
         var nonBlocking = serializedSettings || operation is
             "loadZapretReleases" or "readList" or "openList" or "readListChunk" or "checkListStatus" or
             "openListInNotepad" or "beginSaveList" or "appendSaveListChunk" or "readTelegramLog" or
@@ -573,26 +611,70 @@ public partial class DesktopWindow : Window
             web.PostWebMessageAsJson(JsonSerializer.Serialize(value, DesktopSession.Json));
     }
 
-    private void RequestHide()
+    private bool HasBlockingNonSaveOperation =>
+        _activeOperation is not null &&
+        _activeName is not ("saveNetwork" or "saveSettings" or "saveTelegram" or "saveGeneral");
+
+    private void RequestRelease(string mode)
     {
-        if (!_ready)
+        if (!_ready || _browser?.CoreWebView2 is not { } web)
         {
-            HideAndRelease();
+            if (mode == "hide")
+            {
+                HideAndRelease();
+            }
+            else
+            {
+                _exitConfirmed = true;
+                _quit = true;
+                _ = Dispatcher.BeginInvoke(Close);
+            }
             return;
         }
-        if (_releasePending || _browser?.CoreWebView2 is not { } web) return;
+        if (_releasePending && (_releaseMode == mode || _releaseMode != "hide")) return;
         _releasePending = true;
+        _releaseMode = mode;
         var id = ++_releaseId;
-        Send(web, new { type = "prepareRelease", request = id });
+        Send(web, new { type = "prepareRelease", request = id, mode });
         _releaseTimer?.Stop();
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            if (_releaseId == id)
+            if (_releaseId != id || !_releasePending) return;
+            _releasePending = false;
+            if (ReferenceEquals(_releaseTimer, timer)) _releaseTimer = null;
+            if (_releaseMode == "hide")
             {
-                _releasePending = false;
-                if (ReferenceEquals(_releaseTimer, timer)) _releaseTimer = null;
+                if (WindowState == WindowState.Minimized)
+                {
+                    SystemCommands.RestoreWindow(this);
+                    Activate();
+                }
+                return;
+            }
+            if (_releaseMode == "shutdown")
+            {
+                _exitConfirmed = true;
+                _quit = true;
+                Close();
+                return;
+            }
+            BringToFront();
+            var confirm = System.Windows.MessageBox.Show(
+                "Интерфейс не подтвердил завершение сохранения. Закрыть ZapretManager без ожидания?",
+                "ZapretManager",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (confirm == MessageBoxResult.Yes)
+            {
+                _exitConfirmed = true;
+                _quit = true;
+                Close();
+            }
+            else
+            {
+                _quit = false;
             }
         };
         _releaseTimer = timer;
@@ -746,7 +828,7 @@ public partial class DesktopWindow : Window
 
     private void RequestExit()
     {
-        if (_activeOperation is not null)
+        if (HasBlockingNonSaveOperation)
         {
             System.Windows.MessageBox.Show("Дождитесь окончания операции перед выходом.", "ZapretManager");
             return;
@@ -757,7 +839,7 @@ public partial class DesktopWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (_switchingToLegacy)
+        if (_switchingToLegacy || _exitConfirmed)
         {
             base.OnClosing(e);
             return;
@@ -765,12 +847,27 @@ public partial class DesktopWindow : Window
         if (!_quit && _session.CloseToTray)
         {
             e.Cancel = true;
-            RequestHide();
+            RequestRelease("hide");
+            return;
         }
-        else if (_activeOperation is not null)
+        if (HasBlockingNonSaveOperation)
         {
             e.Cancel = true;
+            System.Windows.MessageBox.Show("Дождитесь окончания операции перед выходом.", "ZapretManager");
+            return;
         }
+        if (_ready && _browser?.CoreWebView2 is not null)
+        {
+            e.Cancel = true;
+            RequestRelease(_shutdownForUpdate ? "shutdown" : "exit");
+            return;
+        }
+        if (_activeOperation is not null)
+        {
+            e.Cancel = true;
+            return;
+        }
+        _exitConfirmed = true;
         base.OnClosing(e);
     }
 

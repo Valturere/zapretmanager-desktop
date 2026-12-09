@@ -357,6 +357,7 @@ internal sealed partial class DesktopSession
         var runtimeConfigChanged = ApplyTelegramSettings(proxy, executable, update, preserveExistingValidSecret: false);
         InvalidateTelegramCache();
         var restartRequired = runtimeConfigChanged && proxy.IsRunning(executable);
+        if (restartRequired) _telegramRestartRequired = true;
         Log(restartRequired
             ? "Настройки TG WS Proxy сохранены. Для применения перезапустите прокси."
             : "Настройки TG WS Proxy сохранены.");
@@ -542,6 +543,8 @@ internal sealed partial class DesktopSession
             throw new InvalidOperationException("TG WS Proxy не подтвердил запуск в автоматическом режиме.");
         }
 
+        _telegramRestartRequired = false;
+
         var finalConfig = proxy.ReadConfig(migrate: false);
         var url = proxy.BuildTelegramProxyUrl(finalConfig);
         try
@@ -672,6 +675,7 @@ internal sealed partial class DesktopSession
             }
             if (!running) throw new InvalidOperationException("TG WS Proxy не подтвердил запуск.");
         }
+        _telegramRestartRequired = false;
         Log(request.Action == "stop" ? "TG WS Proxy остановлен." : "TG WS Proxy запущен.");
     }
 

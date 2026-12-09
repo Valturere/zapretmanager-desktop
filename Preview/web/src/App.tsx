@@ -2,6 +2,7 @@ import {
   Activity, Box, CircleHelp, FlaskConical, Gauge, Globe2, ListFilter, Send, Settings2,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { FlushController } from './autosave-core';
 import { sendToHost } from './contract';
 import type { WorkspaceAdapter } from './contract';
 import { activeProbe } from './probe';
@@ -16,7 +17,7 @@ import { about, Settings } from './pages/Settings';
 import { Telegram } from './pages/Telegram';
 import { Dialog } from './ui/Dialog';
 import type { DialogSpec } from './ui/Dialog';
-import { IconButton, Status } from './ui/primitives';
+import { Button, IconButton, Status } from './ui/primitives';
 import { ScrollArea } from './ui/ScrollArea';
 import { Select } from './ui/Select';
 import { confirm, WorkspaceContext } from './workspace';
@@ -47,10 +48,10 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
   const [notice, setNotice] = useState<{ text: string; tone: Tone } | null>(null);
   const [systemLight, setSystemLight] = useState(() => matchMedia('(prefers-color-scheme: light)').matches);
   const dirty = useRef(false);
-  const flushRef = useRef<(() => Promise<void>) | null>(null);
+  const flushRef = useRef<FlushController | null>(null);
   const currentPage = useRef(page);
   const registerDirty = useCallback((value: boolean) => { dirty.current = value; }, []);
-  const registerFlush = useCallback((fn: (() => Promise<void>) | null) => { flushRef.current = fn; }, []);
+  const registerFlush = useCallback((controller: FlushController | null) => { flushRef.current = controller; }, []);
   const firstRender = useRef(true);
   const active = navigation.find(item => item.id === page)!;
   const Screen = active.screen;
@@ -95,22 +96,103 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
       const message = (event as MessageEvent).data;
       if (message?.type === 'linkError') notify('Не удалось открыть ссылку в браузере', 'error');
       if (message?.type !== 'prepareRelease' || !Number.isInteger(message.request)) return;
+      const mode: 'hide' | 'exit' | 'shutdown' = message.mode === 'exit' || message.mode === 'shutdown' ? message.mode : 'hide';
+      const requestId = message.request as number;
       void (async () => {
-        if (flushRef.current) {
-          try { await flushRef.current(); } catch { }
-        }
+        const res = flushRef.current
+          ? await flushRef.current.flush()
+          : { ok: true as const };
         const snapshot = adapter.getSnapshot();
         const busy = preview && (snapshot.operation || activeProbe(snapshot) || snapshot.diagnostic.busy);
-        if (dirty.current || busy || document.querySelector('dialog[open]')) {
-          notify(dirty.current ? 'Проверьте несохранённые или некорректные поля.'
-            : busy ? 'Дождитесь завершения операции или отмените её.'
-              : 'Сначала закройте диалог.', 'warn');
-          sendToHost({ type: 'releaseResponse', request: message.request });
+
+        if (mode === 'hide') {
+          const hasOpenDialog = Boolean(document.querySelector('dialog[open]'));
+          if (!res.ok || dirty.current || busy || hasOpenDialog) {
+            notify(
+              !res.ok ? res.error
+                : dirty.current ? 'Проверьте несохранённые или некорректные поля.'
+                  : busy ? 'Дождитесь завершения операции или отмените её.'
+                    : 'Сначала закройте открытое окно редактора или диалог.',
+              !res.ok && res.reason === 'error' ? 'error' : 'warn',
+            );
+            sendToHost({ type: 'releaseResponse', request: requestId, mode, allow: false });
+            return;
+          }
+          sendToHost(preview
+            ? { type: 'releaseResponse', request: requestId, mode, allow: true, resume: { page: currentPage.current, snapshot } }
+            : { type: 'releaseResponse', request: requestId, mode, allow: true, page: currentPage.current });
           return;
         }
-        sendToHost(preview
-          ? { type: 'releaseResponse', request: message.request, resume: { page: currentPage.current, snapshot } }
-          : { type: 'releaseResponse', request: message.request, page: currentPage.current });
+
+        const hasUnsavedDialog = Boolean(document.querySelector('[data-unsaved="true"]'));
+        if (res.ok && !dirty.current && !hasUnsavedDialog && !busy) {
+          sendToHost(preview
+            ? { type: 'releaseResponse', request: requestId, mode, allow: true, resume: { page: currentPage.current, snapshot } }
+            : { type: 'releaseResponse', request: requestId, mode, allow: true, page: currentPage.current });
+          return;
+        }
+
+        if (!res.ok && res.reason === 'busy') {
+          notify(res.error, 'warn');
+          sendToHost({ type: 'releaseResponse', request: requestId, mode, allow: false });
+          return;
+        }
+
+        sendToHost({ type: 'releaseAwaitUser', request: requestId });
+        let settled = false;
+        const finishExit = (allow: boolean) => {
+          if (settled) return;
+          settled = true;
+          sendToHost(allow
+            ? (preview
+              ? { type: 'releaseResponse', request: requestId, mode, allow: true, resume: { page: currentPage.current, snapshot: adapter.getSnapshot() } }
+              : { type: 'releaseResponse', request: requestId, mode, allow: true, page: currentPage.current })
+            : { type: 'releaseResponse', request: requestId, mode, allow: false });
+        };
+
+        if (!res.ok && res.reason === 'error') {
+          setSheet({
+            title: 'Не удалось сохранить изменения перед выходом',
+            description: `${res.error} Повторить попытку сохранения или выйти без сохранения?`,
+            dismiss: () => { finishExit(false); return true; },
+            body: close => <footer className="dialog-actions">
+              <Button onClick={() => { close(); finishExit(false); }}>Остаться</Button>
+              <Button kind="primary" onClick={() => {
+                void (async () => {
+                  const retried = flushRef.current ? await flushRef.current.retry() : { ok: true as const };
+                  if (retried.ok && !dirty.current && !document.querySelector('[data-unsaved="true"]')) {
+                    close();
+                    finishExit(true);
+                  } else if (!retried.ok) {
+                    notify(retried.error, 'error');
+                  }
+                })();
+              }}>Повторить</Button>
+              <Button kind="danger" onClick={() => {
+                flushRef.current?.discard();
+                close();
+                finishExit(true);
+              }}>Выйти без сохранения</Button>
+            </footer>,
+          });
+          return;
+        }
+
+        setSheet({
+          title: 'Выйти без сохранения?',
+          description: hasUnsavedDialog
+            ? 'В открытом редакторе списка есть несохранённые изменения. При выходе они будут потеряны.'
+            : 'На странице есть некорректные несохранённые значения. При выходе они будут потеряны.',
+          dismiss: () => { finishExit(false); return true; },
+          body: close => <footer className="dialog-actions">
+            <Button onClick={() => { close(); finishExit(false); }}>Остаться</Button>
+            <Button kind="danger" onClick={() => {
+              flushRef.current?.discard();
+              close();
+              finishExit(true);
+            }}>Выйти без сохранения</Button>
+          </footer>,
+        });
       })();
     }
     host?.addEventListener('message', receive);
@@ -140,13 +222,46 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
   function switchPage(next: Page) {
     if (next === page) return;
     void (async () => {
-      if (flushRef.current) {
-        try { await flushRef.current(); } catch { }
+      const res = flushRef.current ? await flushRef.current.flush() : { ok: true as const };
+      if (!res.ok) {
+        if (res.reason === 'busy') {
+          notify(res.error, 'warn');
+          return;
+        }
+        if (res.reason === 'error') {
+          workspace.dialog({
+            title: 'Не удалось сохранить изменения',
+            description: `${res.error} Повторить сохранение или перейти без сохранения?`,
+            body: close => <footer className="dialog-actions">
+              <Button onClick={close}>Остаться</Button>
+              <Button kind="primary" onClick={() => {
+                void (async () => {
+                  const retried = flushRef.current ? await flushRef.current.retry() : { ok: true as const };
+                  if (retried.ok && !dirty.current) {
+                    close();
+                    setPage(next);
+                  } else if (!retried.ok) {
+                    notify(retried.error, 'error');
+                  }
+                })();
+              }}>Повторить</Button>
+              <Button kind="danger" onClick={() => {
+                flushRef.current?.discard();
+                close();
+                setPage(next);
+              }}>Перейти без сохранения</Button>
+            </footer>,
+          });
+          return;
+        }
       }
       if (!dirty.current) setPage(next);
       else confirm(workspace, 'Оставить некорректные изменения?',
         'На странице есть несохранённые значения с ошибками проверки. При переходе они будут сброшены.',
-        'Перейти без сохранения', () => setPage(next), true);
+        'Перейти без сохранения', () => {
+          flushRef.current?.discard();
+          setPage(next);
+        }, true);
     })();
   }
 

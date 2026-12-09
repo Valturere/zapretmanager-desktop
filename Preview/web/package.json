@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "node tests/run-tests.mjs"
   },
   "dependencies": {
     "lucide-react": "0.577.0",

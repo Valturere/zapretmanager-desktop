@@ -1,6 +1,7 @@
 import { Pencil, RotateCcw, RotateCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAutosaveCoordinator } from '../autosave';
+import { shallowEqualRecord } from '../autosave-core';
 import type { MaintenanceTool, RestartRequiredResponse } from '../contract';
 import { defaultPorts, listNames, networkDefaults } from '../demo';
 import { editList } from '../list-editor';
@@ -73,7 +74,11 @@ export function Network() {
   const [draft, setDraft] = useState<NetworkSettings>(state.network);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [restartNeeded, setRestartNeeded] = useState(false);
+  const draftRef = useRef<NetworkSettings>(state.network);
+  draftRef.current = draft;
   const lastSavedRef = useRef<NetworkSettings>(state.network);
+  const latestBackendRef = useRef<NetworkSettings>(state.network);
+  latestBackendRef.current = state.network;
 
   useEffect(() => {
     if (!zapretRunning && restartNeeded) setRestartNeeded(false);
@@ -92,17 +97,17 @@ export function Network() {
     }
   }, [ctx, dispatch]);
 
-  const autosave = useAutosaveCoordinator<NetworkSettings>(persistNetwork, !!state.operation);
+  // Do not treat saveNetwork's own transient operation label as a foreign busy lock between Response and finally SendSnapshot().
+  const foreignBusy = Boolean(state.operation && state.operation !== 'Сохранение сетевых параметров');
+  const autosave = useAutosaveCoordinator<NetworkSettings>(persistNetwork, foreignBusy);
 
-  // Sync external updates (e.g. tray DNS toggle or recovery) when draft has no local uncommitted divergence.
+  // Sync external updates (e.g. tray DNS toggle or recovery) ONLY when no newer local edits are pending/debounced/in-flight/failed/invalid.
   useEffect(() => {
-    const prev = lastSavedRef.current;
-    const same = (Object.keys(prev) as (keyof NetworkSettings)[]).every(k => prev[k] === state.network[k]);
-    if (!same) {
+    if (autosave.shouldAdoptSnapshot(state.network, draftRef.current, lastSavedRef.current, shallowEqualRecord)) {
       lastSavedRef.current = state.network;
       setDraft(state.network);
     }
-  }, [state.network]);
+  }, [state.network, autosave]);
 
   const validation = validateNetwork(draft, advanced);
   const hasUncommittedInvalid = !validation.valid &&
@@ -113,10 +118,21 @@ export function Network() {
     return () => ctx.registerDirty(false);
   }, [hasUncommittedInvalid, ctx]);
 
+  const flushController = useMemo(() => ({
+    flush: () => autosave.flush(),
+    retry: () => autosave.retryAsync(),
+    discard: () => {
+      autosave.discard();
+      lastSavedRef.current = latestBackendRef.current;
+      setDraft(latestBackendRef.current);
+      setTouched({});
+    },
+  }), [autosave]);
+
   useEffect(() => {
-    ctx.registerFlush(autosave.flush);
+    ctx.registerFlush(flushController);
     return () => ctx.registerFlush(null);
-  }, [autosave.flush, ctx]);
+  }, [flushController, ctx]);
 
   function commitImmediate(next: NetworkSettings) {
     setDraft(next);
@@ -124,7 +140,7 @@ export function Network() {
     if (check.valid) {
       autosave.enqueue(next);
     } else {
-      autosave.cancelScheduled();
+      autosave.recordInvalid();
     }
   }
 
@@ -135,7 +151,7 @@ export function Network() {
     if (check.valid) {
       autosave.schedule(next, 650);
     } else {
-      autosave.cancelScheduled();
+      autosave.recordInvalid();
     }
   }
 
@@ -148,10 +164,18 @@ export function Network() {
   }
 
   function revertLastValid() {
-    autosave.cancelScheduled();
-    autosave.state.clearError();
+    autosave.discard();
+    lastSavedRef.current = state.network;
     setDraft(state.network);
     setTouched({});
+  }
+
+  const showRestartBanner = (restartNeeded || Boolean(state.networkRestartRequired)) && zapretRunning;
+  function dismissRestartBanner() {
+    setRestartNeeded(false);
+    if (!ctx.preview) {
+      dispatch({ operation: 'dismissRestart', payload: { target: 'network' } });
+    }
   }
 
   async function runNetworkMaintenance(tool: MaintenanceTool) {
@@ -182,7 +206,7 @@ export function Network() {
 
   return <div className="page settings-page">
     <PageHeader title="Сеть" description="DNS, фильтрация трафика и списки исключений." />
-    {restartNeeded && zapretRunning && <Callout tone="warn">
+    {showRestartBanner && <Callout tone="warn">
       <strong>Настройки сети сохранены</strong>
       <p>Чтобы новые параметры фильтрации начали действовать, перезапустите активный профиль Zapret.</p>
       <div className="actions" style={{ marginTop: 6 }}>
@@ -190,7 +214,7 @@ export function Network() {
           setRestartNeeded(false);
           dispatch({ operation: 'restartZapret', payload: {} });
         }}>Применить и перезапустить</Button>
-        <Button kind="quiet" onClick={() => setRestartNeeded(false)}>Позже</Button>
+        <Button kind="quiet" onClick={dismissRestartBanner}>Позже</Button>
       </div>
     </Callout>}
     {autosave.state.error && <Callout tone="error">

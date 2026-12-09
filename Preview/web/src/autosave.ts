@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AutosaveQueue } from './autosave-core';
+import type { FlushController, FlushResult } from './autosave-core';
+
+export type { FlushController, FlushResult };
 
 export interface SaveQueueState {
   saving: boolean;
@@ -8,125 +12,116 @@ export interface SaveQueueState {
 }
 
 /**
- * Serialized FIFO autosave coordinator that coalesces rapid edits so older requests
- * never overwrite newer values, retries automatically if backend was temporarily busy,
- * and supports flushing pending debounced edits on page switch or hide-to-tray.
+ * Serialized autosave coordinator backed by AutosaveQueue.
+ * - Never overwrites an active drain Promise with an already-resolved Promise;
+ * - Coalesces rapid edits and waits for backend busy state during flush();
+ * - Tracks monotonic edit revisions so stale snapshots never clobber newer local edits;
+ * - Promotes pending debounced valid edits on component unmount instead of dropping them.
  */
 export function useAutosaveCoordinator<TPayload>(
   persist: (payload: TPayload) => Promise<void>,
   busy: boolean,
+  options?: { merge?: (queued: TPayload, incoming: TPayload) => TPayload },
 ) {
-  const persistRef = useRef(persist);
-  persistRef.current = persist;
-
-  const inFlight = useRef(false);
-  const queued = useRef<TPayload | null>(null);
-  const failedPayload = useRef<TPayload | null>(null);
-  const debounceTimer = useRef<number | undefined>(undefined);
-  const debouncedPayload = useRef<TPayload | null>(null);
-  const activePromise = useRef<Promise<void>>(Promise.resolve());
-  const mounted = useRef(true);
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
-
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const queueRef = useRef<AutosaveQueue<TPayload> | null>(null);
+  if (!queueRef.current) {
+    queueRef.current = new AutosaveQueue<TPayload>({
+      persist,
+      merge: options?.merge,
+      onStateChange: next => {
+        setSaving(next.saving);
+        setError(next.error);
+      },
+    });
+  }
+
+  queueRef.current.setPersist(persist);
+
   useEffect(() => {
-    mounted.current = true;
+    queueRef.current?.setBusy(busy);
+  }, [busy]);
+
+  useEffect(() => {
+    const queue = queueRef.current;
     return () => {
-      mounted.current = false;
-      window.clearTimeout(debounceTimer.current);
+      queue?.onUnmount();
     };
   }, []);
 
-  const drain = useCallback(async () => {
-    if (inFlight.current || busyRef.current) return;
-    if (queued.current === null) return;
-    inFlight.current = true;
-    if (mounted.current) setSaving(true);
-
-    try {
-      while (queued.current !== null && !busyRef.current) {
-        const next = queued.current;
-        queued.current = null;
-        try {
-          await persistRef.current(next);
-          failedPayload.current = null;
-          if (mounted.current) setError(null);
-        } catch (err) {
-          failedPayload.current = next;
-          const message = err instanceof Error ? err.message : 'Не удалось сохранить настройки.';
-          if (mounted.current) setError(message);
-        }
-      }
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) setSaving(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!busy && queued.current !== null && !inFlight.current) {
-      activePromise.current = drain();
-    }
-  }, [busy, drain]);
-
   const enqueue = useCallback((payload: TPayload) => {
-    window.clearTimeout(debounceTimer.current);
-    debouncedPayload.current = null;
-    queued.current = payload;
-    activePromise.current = drain();
-  }, [drain]);
+    queueRef.current?.recordValidEdit(payload, 0);
+  }, []);
 
   const schedule = useCallback((payload: TPayload, delayMs = 650) => {
-    debouncedPayload.current = payload;
-    window.clearTimeout(debounceTimer.current);
-    debounceTimer.current = window.setTimeout(() => {
-      const ready = debouncedPayload.current;
-      debouncedPayload.current = null;
-      if (ready !== null) {
-        queued.current = ready;
-        activePromise.current = drain();
-      }
-    }, delayMs);
-  }, [drain]);
+    queueRef.current?.recordValidEdit(payload, delayMs);
+  }, []);
+
+  const recordInvalid = useCallback(() => {
+    queueRef.current?.recordInvalidEdit();
+  }, []);
 
   const cancelScheduled = useCallback(() => {
-    window.clearTimeout(debounceTimer.current);
-    debouncedPayload.current = null;
+    queueRef.current?.cancelScheduled();
   }, []);
 
-  const flush = useCallback(async () => {
-    window.clearTimeout(debounceTimer.current);
-    if (debouncedPayload.current !== null) {
-      queued.current = debouncedPayload.current;
-      debouncedPayload.current = null;
-    }
-    if (queued.current !== null && !inFlight.current && !busyRef.current) {
-      activePromise.current = drain();
-    }
-    await activePromise.current;
-  }, [drain]);
+  const flush = useCallback(async (busyTimeoutMs?: number): Promise<FlushResult> => {
+    if (!queueRef.current) return { ok: true };
+    return queueRef.current.flush(busyTimeoutMs);
+  }, []);
+
+  const retryAsync = useCallback(async (busyTimeoutMs?: number): Promise<FlushResult> => {
+    if (!queueRef.current) return { ok: true };
+    return queueRef.current.retry(busyTimeoutMs);
+  }, []);
 
   const retry = useCallback(() => {
-    if (failedPayload.current !== null) {
-      queued.current = failedPayload.current;
-      failedPayload.current = null;
-      activePromise.current = drain();
-    }
-  }, [drain]);
+    void retryAsync();
+  }, [retryAsync]);
 
   const clearError = useCallback(() => {
-    failedPayload.current = null;
-    setError(null);
+    queueRef.current?.clearError();
   }, []);
+
+  const discard = useCallback(() => {
+    queueRef.current?.discardPendingAndErrors();
+  }, []);
+
+  const shouldAdoptSnapshot = useCallback(<TSnapshot,>(
+    incoming: TSnapshot,
+    currentDraft: TSnapshot,
+    lastConfirmed: TSnapshot,
+    equals: (a: TSnapshot, b: TSnapshot) => boolean,
+  ): boolean => {
+    return queueRef.current?.shouldAdoptIncomingSnapshot(incoming, currentDraft, lastConfirmed, equals) ?? true;
+  }, []);
+
+  const hasPendingChanges = useCallback((): boolean => {
+    return queueRef.current?.hasPendingLocalChanges() ?? false;
+  }, []);
+
+  const controllerRef = useRef<FlushController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = {
+      flush: () => flush(),
+      retry: () => retryAsync(),
+      discard: () => discard(),
+    };
+  }
 
   return {
     enqueue,
     schedule,
+    recordInvalid,
     cancelScheduled,
     flush,
+    retryAsync,
+    discard,
+    shouldAdoptSnapshot,
+    hasPendingChanges,
+    controller: controllerRef.current,
     state: { saving, error, retry, clearError } satisfies SaveQueueState,
   };
 }
