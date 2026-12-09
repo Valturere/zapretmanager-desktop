@@ -65,6 +65,7 @@ internal sealed partial class DesktopSession
         var backups = new Dictionary<string, byte[]?>(StringComparer.OrdinalIgnoreCase);
         if (requiresKernelRestart)
         {
+            EnsureNoBlockedFlowsealRecovery();
             var installation = RequireInstallation();
             EnsureNoIpSetTransaction(installation);
             if (youtubeChanged && (!installation.Engine.SupportsYouTubeWs || !YouTubeWsService.IsValid(youtubeMode)))
@@ -129,7 +130,7 @@ internal sealed partial class DesktopSession
                 }
             }
 
-            if (dnsApplied)
+            if (dnsApplied && !DnsService.IsRemovedLegacyProfileKey(current.Dns))
             {
                 try
                 {
@@ -192,6 +193,7 @@ internal sealed partial class DesktopSession
             case "restoreIpSet":
             case "ipset":
             {
+                EnsureNoBlockedFlowsealRecovery();
                 var installation = RequireInstallation();
                 EnsureNoIpSetTransaction(installation);
                 await _maintenance.UpdateIpSetListAsync(installation, token);
@@ -201,6 +203,7 @@ internal sealed partial class DesktopSession
             }
             case "restoreFakes":
             {
+                EnsureNoBlockedFlowsealRecovery();
                 var root = RequireInstallation();
                 EnsureNoIpSetTransaction(root);
                 await new UpstreamDefaultsService().EnsureAsync(root.RootPath, root.Version, token);

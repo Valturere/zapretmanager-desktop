@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { sendToHost } from './contract';
-import type { BackendRequest, ReleasePage, ReleaseQuery, RestartRequiredResponse, WorkspaceAdapter } from './contract';
+import type { BackendRequest, LicensesResponse, ReleasePage, ReleaseQuery, RestartRequiredResponse, WorkspaceAdapter } from './contract';
 import type { ListId, Page, Snapshot } from './model';
 import './styles/theme.css';
 import './styles/controls.css';
@@ -13,7 +13,8 @@ type Request =
   | BackendRequest
   | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
   | { operation: 'readList'; payload: { id: ListId } }
-  | { operation: 'readTelegramLog'; payload: Record<string, never> };
+  | { operation: 'readTelegramLog'; payload: Record<string, never> }
+  | { operation: 'readLicenses'; payload: Record<string, never> };
 type Result = { type: 'response'; id: string; ok: boolean; data?: unknown; error?: string };
 type Message = Result | { type: 'snapshot'; state: Snapshot; page?: Page };
 
@@ -77,6 +78,7 @@ const adapter: WorkspaceAdapter = {
   writeList: async (id, value, original) =>
     await request({ operation: 'saveList', payload: { id, value, original } }) as RestartRequiredResponse,
   readTelegramLog: async () => await request({ operation: 'readTelegramLog', payload: {} }) as string,
+  readLicenses: async () => await request({ operation: 'readLicenses', payload: {} }) as LicensesResponse,
 };
 
 window.chrome?.webview?.addEventListener('message', (event: Event) => {

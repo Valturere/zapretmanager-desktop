@@ -33,7 +33,13 @@ public partial class DesktopWindow : Window
         ["zapret"] = "https://github.com/Flowseal/zapret-discord-youtube/releases",
         ["telegram"] = "https://github.com/Flowseal/tg-ws-proxy/releases",
         ["guide"] = "https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfProxy.md",
-        ["license"] = "https://www.gnu.org/licenses/gpl-3.0.html"
+        ["license"] = "https://www.gnu.org/licenses/gpl-3.0.html",
+        ["flowsealZapret"] = "https://github.com/Flowseal/zapret-discord-youtube",
+        ["flowsealTelegram"] = "https://github.com/Flowseal/tg-ws-proxy",
+        ["bolvanZapret"] = "https://github.com/bol-van/zapret",
+        ["bolvanZapret2"] = "https://github.com/bol-van/zapret2",
+        ["windivert"] = "https://github.com/basil00/WinDivert",
+        ["hyperion"] = "https://github.com/hyperion-cs/dpi-checkers"
     };
     private static readonly HashSet<string> Pages = new(StringComparer.Ordinal)
     {
@@ -60,6 +66,7 @@ public partial class DesktopWindow : Window
     private bool _releasePending;
     private bool _closing;
     private bool _quit;
+    private bool _switchingToLegacy;
     private bool _light;
     private bool _needsRuntime;
     private bool _checkingInBackground;
@@ -79,13 +86,14 @@ public partial class DesktopWindow : Window
             _quit = true;
             Close();
         });
-        _session.Initialize();
+        _session.Initialize(updateAck?.TransactionId);
         if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && isolatedDirectory is null)
         {
             new StorageCleanupService().CleanupManagerUpdateArtifacts(
                 activeManagerExecutablePath: Environment.ProcessPath,
                 activeTransactionId: updateAck?.TransactionId,
-                allowBackupExeCleanup: updateAck is null);
+                allowBackupExeCleanup: updateAck is null,
+                currentDisplayVersion: DesktopSession.GetManagerDisplayVersion());
         }
         SetTheme(false);
 
@@ -195,7 +203,15 @@ public partial class DesktopWindow : Window
         if (_closing || _browser is not null || !IsVisible) return;
         StartupPanel.Visibility = Visibility.Visible;
         ReopenButton.Visibility = Visibility.Collapsed;
+        FallbackWpfButton.Visibility = Visibility.Collapsed;
         StartupMessage.Text = "Открываем интерфейс…";
+        if (!ManagerUpdateService.IsWebView2RuntimeAvailable(out _))
+        {
+            ShowBrowserError(
+                "Не найден Microsoft Edge WebView2 Runtime. Вы можете установить официальный WebView2 Runtime или открыть классический интерфейс — настройки, служба Zapret и TG WS Proxy сохранятся без изменений.",
+                needsRuntime: true);
+            return;
+        }
         var view = new WebView2 { Visibility = Visibility.Hidden, DefaultBackgroundColor = BrowserBackground };
         _browser = view;
         BrowserHost.Children.Add(view);
@@ -252,7 +268,13 @@ public partial class DesktopWindow : Window
         }
         catch (WebView2RuntimeNotFoundException)
         {
-            if (ReferenceEquals(view, _browser)) ShowBrowserError("Для запуска нужен Microsoft Edge WebView2 Runtime.", true);
+            if (ReferenceEquals(view, _browser))
+                ShowBrowserError("Для нового интерфейса нужен Microsoft Edge WebView2 Runtime. Установите официальный компонент или откройте классический интерфейс.", true);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
+        {
+            if (ReferenceEquals(view, _browser))
+                ShowBrowserError($"Не удалось загрузить компонент WebView2Loader.dll ({ex.Message}). Вы можете перейти в классический интерфейс.", true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -354,7 +376,7 @@ public partial class DesktopWindow : Window
             Send(web, new Response("response", id, stopped, null, stopped ? null : "Проверка не запущена."));
             return;
         }
-        var nonBlocking = operation is "loadZapretReleases" or "readList" or "readTelegramLog" or "openFolder" or "openTelegramLink";
+        var nonBlocking = operation is "loadZapretReleases" or "readList" or "readTelegramLog" or "readLicenses" or "openFolder" or "openTelegramLink";
         if ((!nonBlocking && (_activeOperation is not null || _checkingInBackground)) || _requests.Count >= 8)
         {
             Send(web, new Response("response", id, false, null, "Дождитесь завершения текущей операции."));
@@ -425,6 +447,12 @@ public partial class DesktopWindow : Window
 
     private void SendSnapshot()
     {
+        if (_closing) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(SendSnapshot);
+            return;
+        }
         if (_connected && _browser?.CoreWebView2 is { } web)
             Send(web, new { type = "snapshot", state = _session.Snapshot(), page = _page });
     }
@@ -529,7 +557,6 @@ public partial class DesktopWindow : Window
             var dnsEntries = new List<(string Key, string Label)>
             {
                 (DnsService.SystemProfileKey, "Системный (DHCP)"),
-                ("xbox", "XBOX DNS"),
                 ("cloudflare", "Cloudflare DNS"),
                 ("google", "Google DNS"),
                 ("quad9", "Quad9 DNS")
@@ -614,6 +641,11 @@ public partial class DesktopWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        if (_switchingToLegacy)
+        {
+            base.OnClosing(e);
+            return;
+        }
         if (!_quit && _session.CloseToTray)
         {
             e.Cancel = true;
@@ -640,7 +672,10 @@ public partial class DesktopWindow : Window
         _tray.Dispose();
         _icon?.Dispose();
         base.OnClosed(e);
-        System.Windows.Application.Current.Shutdown();
+        if (!_switchingToLegacy)
+        {
+            System.Windows.Application.Current.Shutdown();
+        }
     }
 
     private void DisposeBrowser()
@@ -674,6 +709,7 @@ public partial class DesktopWindow : Window
 
     private void ShowBrowserError(string message, bool needsRuntime = false)
     {
+        // Transactional updates MUST receive a "failed" readiness ack on WebView2 failure (never masked by WPF fallback).
         WriteUpdateAckOnce("failed", "visible-react", message);
         DisposeBrowser();
         _needsRuntime = needsRuntime;
@@ -681,6 +717,27 @@ public partial class DesktopWindow : Window
         StartupPanel.Visibility = Visibility.Visible;
         ReopenButton.Content = needsRuntime ? "Установить WebView2 Runtime" : "Повторить запуск";
         ReopenButton.Visibility = Visibility.Visible;
+        FallbackWpfButton.Visibility = _updateAck is null ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OpenClassicInterfaceClick(object sender, RoutedEventArgs args)
+    {
+        SwitchToClassicInterface();
+    }
+
+    internal void SwitchToClassicInterface()
+    {
+        if (_switchingToLegacy || _closing || _updateAck is not null) return;
+        _switchingToLegacy = true;
+        _poll.Stop();
+        _scheduledUpdates.Stop();
+        DisposeBrowser();
+        _tray.Visible = false;
+        if (System.Windows.Application.Current is App app)
+        {
+            app.SwitchToClassicWindow(startHidden: false);
+        }
+        Close();
     }
 
     private async void RetryBrowser(object sender, RoutedEventArgs args)

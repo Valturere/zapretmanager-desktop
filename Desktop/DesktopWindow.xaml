@@ -63,10 +63,14 @@
             </DockPanel>
         </Border>
         <Grid x:Name="BrowserHost" Grid.Row="1">
-            <StackPanel x:Name="StartupPanel" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="32">
+            <StackPanel x:Name="StartupPanel" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="32" MaxWidth="520">
                 <TextBlock x:Name="StartupMessage" TextWrapping="Wrap" TextAlignment="Center" Text="Открываем интерфейс…" />
-                <Button x:Name="ReopenButton" Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,14,0,0"
-                        Padding="14,7" Content="Открыть интерфейс" Click="RetryBrowser" />
+                <WrapPanel HorizontalAlignment="Center" Margin="0,14,0,0">
+                    <Button x:Name="ReopenButton" Visibility="Collapsed" Margin="4"
+                            Padding="14,7" Content="Открыть интерфейс" Click="RetryBrowser" />
+                    <Button x:Name="FallbackWpfButton" Visibility="Collapsed" Margin="4"
+                            Padding="14,7" Content="Открыть классический интерфейс" Click="OpenClassicInterfaceClick" />
+                </WrapPanel>
             </StackPanel>
         </Grid>
     </Grid>

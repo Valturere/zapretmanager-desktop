@@ -16,6 +16,7 @@ export interface Workspace {
   readList?: WorkspaceAdapter['readList'];
   writeList?: WorkspaceAdapter['writeList'];
   readTelegramLog?: WorkspaceAdapter['readTelegramLog'];
+  readLicenses?: WorkspaceAdapter['readLicenses'];
   dialog: (spec: DialogSpec) => void;
   notify: (text: string, tone?: Tone) => void;
   registerDirty: (dirty: boolean) => void;

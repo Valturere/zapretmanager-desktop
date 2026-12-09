@@ -11,15 +11,16 @@ public sealed class DnsService
     private static readonly TimeSpan PowerShellCommandTimeout = TimeSpan.FromSeconds(20);
 
     public const string SystemProfileKey = "system";
-    public const string XboxProfileKey = "xbox";
     public const string CloudflareProfileKey = "cloudflare";
     public const string GoogleProfileKey = "google";
     public const string Quad9ProfileKey = "quad9";
     public const string CustomProfileKey = "custom";
-    public const string XboxDohTemplate = "https://xbox-dns.ru/dns-query";
     public const string CloudflareDohTemplate = "https://cloudflare-dns.com/dns-query";
     public const string GoogleDohTemplate = "https://dns.google/dns-query";
     public const string Quad9DohTemplate = "https://dns.quad9.net/dns-query";
+
+    public static bool IsRemovedLegacyProfileKey(string? profileKey)
+        => string.Equals(profileKey?.Trim(), "xbox", StringComparison.OrdinalIgnoreCase);
 
     public sealed record DnsProfileDefinition(string Key, string Label, IReadOnlyList<string> ServerAddresses, string? DohTemplate);
 
@@ -41,7 +42,6 @@ public sealed class DnsService
         return
         [
             new(SystemProfileKey, "Системный (DHCP)", [], null),
-            new(XboxProfileKey, "XBOX DNS", ["111.88.96.50", "111.88.96.51"], XboxDohTemplate),
             new(CloudflareProfileKey, "Cloudflare DNS", ["1.1.1.1", "1.0.0.1"], CloudflareDohTemplate),
             new(GoogleProfileKey, "Google DNS", ["8.8.8.8", "8.8.4.4"], GoogleDohTemplate),
             new(Quad9ProfileKey, "Quad9 DNS", ["9.9.9.9", "149.112.112.112"], Quad9DohTemplate),

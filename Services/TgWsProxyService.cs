@@ -388,7 +388,13 @@ public sealed class TgWsProxyService
     {
         var normalizedCurrentVersion = NormalizeVersion(currentVersion);
         var isInstalled = !string.IsNullOrWhiteSpace(normalizedCurrentVersion);
-        var isUpdateAvailable = !isInstalled || CompareVersions(normalizedCurrentVersion, latestVersion) < 0;
+        var parsedCurrent = isInstalled ? ReleaseVersion.Parse(normalizedCurrentVersion) : null;
+        var parsedLatest = ReleaseVersion.Parse(latestVersion);
+        var isUpdateAvailable = !isInstalled
+            ? true
+            : (parsedCurrent is not null && parsedLatest is not null
+                ? parsedCurrent.CompareTo(parsedLatest) < 0
+                : false);
 
         if (isUpdateAvailable && string.IsNullOrWhiteSpace(downloadUrl))
         {
@@ -1248,6 +1254,13 @@ public sealed class TgWsProxyService
 
     private static int CompareVersions(string currentVersion, string latestVersion)
     {
+        var currentSemver = ReleaseVersion.Parse(currentVersion);
+        var latestSemver = ReleaseVersion.Parse(latestVersion);
+        if (currentSemver is not null && latestSemver is not null)
+        {
+            return currentSemver.CompareTo(latestSemver);
+        }
+
         var current = ParseComparableVersion(currentVersion);
         var latest = ParseComparableVersion(latestVersion);
         return current.CompareTo(latest);

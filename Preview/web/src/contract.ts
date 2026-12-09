@@ -40,6 +40,11 @@ export interface CloudflareTestResponse {
   total: number;
 }
 
+export interface LicensesResponse {
+  notices: string;
+  gpl3: string;
+}
+
 export interface ReleaseQuery {
   includePrerelease: boolean;
   query: string;
@@ -93,6 +98,7 @@ export interface WorkspaceAdapter {
   readList?(id: ListId): Promise<string>;
   writeList?(id: ListId, value: string, original: string): Promise<RestartRequiredResponse | void>;
   readTelegramLog?(): Promise<string>;
+  readLicenses?(): Promise<LicensesResponse>;
 }
 
 export interface PreviewResume {
@@ -108,7 +114,8 @@ type HostMessage =
   | { type: 'openLink'; id: LinkId }
   | { type: 'request'; id: string; request: BackendRequest | { operation: 'loadZapretReleases'; payload: ReleaseQuery }
       | { operation: 'readList'; payload: { id: ListId } }
-      | { operation: 'readTelegramLog'; payload: Record<string, never> } }
+      | { operation: 'readTelegramLog'; payload: Record<string, never> }
+      | { operation: 'readLicenses'; payload: Record<string, never> } }
   | { type: 'cancelRequest'; id: string };
 
 declare global {

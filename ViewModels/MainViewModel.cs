@@ -184,6 +184,7 @@ public sealed partial class MainViewModel : ObservableObject
             _settingsService.Save(_settings);
         }
 
+        _settingsService.EnsureLegacySnapshotOnStartup();
         _settings.PreferredDnsProfileKey = string.IsNullOrWhiteSpace(_settings.PreferredDnsProfileKey)
             ? DnsService.SystemProfileKey
             : _settings.PreferredDnsProfileKey;
@@ -307,6 +308,14 @@ public sealed partial class MainViewModel : ObservableObject
         SyncEmbeddedNetworkSettings();
         InitializeActiveFakes();
         LoadTgWsProxyEditor();
+
+        if (DnsService.IsRemovedLegacyProfileKey(_settings.PreferredDnsProfileKey))
+        {
+            _inlineNotificationText = "Встроенный профиль XBOX DNS удалён, так как сервис больше не работает. Настройки DNS Windows не изменялись — выберите другой профиль DNS.";
+            _isInlineNotificationVisible = true;
+            _isInlineNotificationError = false;
+            _lastActionText = "Внимание: профиль XBOX DNS удалён";
+        }
     }
 
     public ObservableCollection<ConfigProfile> Configs { get; }

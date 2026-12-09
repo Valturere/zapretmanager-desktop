@@ -115,11 +115,22 @@ function ComponentEntry({ id, installed, available, path, status, tone, engine, 
 
 function ZapretEntry({ ctx }: { ctx: Workspace }) {
   const { dispatch, state } = ctx;
-  const { installation, available, backup } = state.components.zapret;
+  const { installation, available, backup, updateAvailable, comparisonStatus } = state.components.zapret;
   const busy = !!state.operation;
   const order = installation && available ? releaseOrder(available, installation.version) : null;
-  const hasUpdate = !!(available?.compatibility.supported && (order ?? 0) > 0);
+  const hasUpdate = updateAvailable !== undefined
+    ? updateAvailable
+    : !!(available?.compatibility.supported && (order ?? 0) > 0);
   const action = !installation ? 'install' : hasUpdate ? 'update' : 'reinstall';
+  const statusLabel = !installation ? 'Не установлен'
+    : comparisonStatus === 'error' ? 'Ошибка проверки'
+      : comparisonStatus === 'unknown' ? 'Версия не определена'
+        : hasUpdate ? 'Есть обновление'
+          : comparisonStatus === 'unchecked' || (comparisonStatus === undefined && order == null) ? 'Обновления не проверены'
+            : 'Актуален';
+  const statusTone: Tone = !installation ? 'muted'
+    : hasUpdate || comparisonStatus === 'error' || comparisonStatus === 'unknown' || comparisonStatus === 'unchecked' || (comparisonStatus === undefined && order == null) ? 'warn'
+      : 'ok';
   const run = (request: ZapretAction) => { void runZapretVersion(ctx, request); };
   function removeZapret() {
     if (ctx.preview) {
@@ -161,8 +172,8 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
   }
   return <ComponentEntry id="zapret" installed={installation?.version} available={available?.version}
     path={installation?.path} engine={installation?.engine.executable}
-    status={!installation ? 'Не установлен' : hasUpdate ? 'Есть обновление' : order == null ? 'Обновления не проверены' : 'Актуален'}
-    tone={!installation ? 'muted' : hasUpdate || order == null ? 'warn' : 'ok'}>
+    status={statusLabel}
+    tone={statusTone}>
     <Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}
       disabled={busy || (!available?.compatibility.supported && action !== 'reinstall')} onClick={primary}>{actions[action]}</Button>
     <Button disabled={busy} onClick={() => openReleasePicker(ctx)}>Выбрать версию</Button>
@@ -181,7 +192,9 @@ function ZapretEntry({ ctx }: { ctx: Workspace }) {
 function OtherEntry({ ctx, id }: { ctx: Workspace; id: Exclude<ComponentId, 'zapret'> }) {
   const { state, dispatch, preview } = ctx;
   const info = state.components[id];
-  const hasUpdate = !!(info.installed && info.available && isNewer(info.available, info.installed));
+  const hasUpdate = info.updateAvailable !== undefined
+    ? info.updateAvailable
+    : !!(info.installed && info.available && isNewer(info.available, info.installed));
   const action = !info.installed ? 'install' : hasUpdate ? 'update' : 'reinstall';
   const liveTelegram = !preview && id === 'telegram';
   const liveManager = !preview && id === 'manager';
@@ -210,8 +223,16 @@ function OtherEntry({ ctx, id }: { ctx: Workspace; id: Exclude<ComponentId, 'zap
         : (preview ? 'Компонент будет удалён из демонстрационного состояния.' : 'Процесс TG WS Proxy будет остановлен, а исполняемый файл и автозапуск удалены.'),
       liveManager ? 'Удалить программу' : 'Удалить', () => run('remove'), true);
   }
-  const statusText = !info.installed ? 'Не установлен' : hasUpdate ? 'Есть обновление' : info.available ? 'Актуален' : 'Обновления не проверены';
-  const statusTone: Tone = !info.installed ? 'muted' : hasUpdate ? 'warn' : info.available ? 'ok' : 'muted';
+  const statusText = !info.installed ? 'Не установлен'
+    : info.comparisonStatus === 'error' ? 'Ошибка проверки'
+      : info.comparisonStatus === 'unknown' ? 'Версия не определена'
+        : hasUpdate ? 'Есть обновление'
+          : info.comparisonStatus === 'unchecked' ? 'Обновления не проверены'
+            : info.available ? 'Актуален' : 'Обновления не проверены';
+  const statusTone: Tone = !info.installed ? 'muted'
+    : hasUpdate || info.comparisonStatus === 'error' || info.comparisonStatus === 'unknown' ? 'warn'
+      : info.comparisonStatus === 'unchecked' ? 'muted'
+        : info.available ? 'ok' : 'muted';
   return <ComponentEntry id={id} installed={info.installed} available={info.available || null} path={info.path}
     status={statusText} tone={statusTone}>
     {preview || liveTelegram ? <><Button icon={action === 'reinstall' ? RotateCw : ArrowDownToLine} kind={action === 'reinstall' ? 'secondary' : 'primary'}

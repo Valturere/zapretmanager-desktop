@@ -8,7 +8,25 @@ export type ComponentId = 'zapret' | 'telegram' | 'manager';
 export type UpdateChannel = 'stable' | 'preview';
 export type CatalogMode = 'default' | 'new-release' | 'load-error' | 'empty' | 'install-error';
 export type ListId = 'targets' | 'include' | 'exclude' | 'subnets' | 'ipset' | 'hosts';
-export type LinkId = ComponentId | 'project' | 'guide' | 'license';
+export type LinkId =
+  | ComponentId
+  | 'project'
+  | 'guide'
+  | 'license'
+  | 'flowsealZapret'
+  | 'flowsealTelegram'
+  | 'bolvanZapret'
+  | 'bolvanZapret2'
+  | 'windivert'
+  | 'hyperion';
+export type ComponentComparisonStatus =
+  | 'not-installed'
+  | 'unchecked'
+  | 'up-to-date'
+  | 'update-available'
+  | 'ahead'
+  | 'unknown'
+  | 'error';
 
 export interface ConfigProfile {
   id: string;
@@ -85,6 +103,9 @@ export interface InstalledComponent {
   available: string;
   previous: string | null;
   path: string;
+  updateAvailable?: boolean;
+  comparisonStatus?: ComponentComparisonStatus;
+  checkError?: string | null;
 }
 
 export interface ZapretEngine {
@@ -118,6 +139,9 @@ export interface ZapretComponent {
   backup: ZapretInstallation | null;
   available: ZapretRelease | null;
   path: string;
+  updateAvailable?: boolean;
+  comparisonStatus?: ComponentComparisonStatus;
+  checkError?: string | null;
 }
 
 export interface TelegramSettings {
@@ -186,7 +210,14 @@ export interface Snapshot {
   fakeCandidates?: string[];
   runs: Partial<Record<Mode, ProbeRun>>;
   probeHistory?: ProbeRun[];
-  diagnostic: { busy: boolean; done: number; checks: DiagnosticCheck[] };
+  diagnostic: {
+    busy: boolean;
+    done: number;
+    total?: number;
+    currentCheck?: string | null;
+    status?: 'idle' | 'running' | 'complete' | 'cancelled' | 'error';
+    checks: DiagnosticCheck[];
+  };
   activity: { text: string; time: string; tone: Tone }[];
   logs: string[];
   operation: string | null;

@@ -139,6 +139,7 @@ export function App({ adapter, initialPage = 'overview' }: { adapter: WorkspaceA
     state, preview, navigate: switchPage, dispatch: adapter.dispatch, invoke: adapter.invoke,
     loadZapretReleases: adapter.loadZapretReleases,
     readList: adapter.readList, writeList: adapter.writeList, readTelegramLog: adapter.readTelegramLog,
+    readLicenses: adapter.readLicenses,
     dialog: setSheet, notify, registerDirty,
   };
 

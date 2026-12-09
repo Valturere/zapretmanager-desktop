@@ -62,8 +62,11 @@ export function Overview() {
     <section className="overview-primary" aria-label="Состояние Zapret">
       <div className="overview-signal" data-tone={tone}><ShieldIcon size={28} strokeWidth={1.5} aria-hidden /></div>
       <div className="overview-head">
-        <div className="hero-version"><span>Zapret</span>{installed && <code>{installed}</code>}</div>
-        <h2>{headline}</h2><p>{details}</p>
+        <div className="overview-title-row">
+          <h2>{headline}</h2>
+          <div className="hero-version"><span>Zapret</span>{installed && <code>{installed}</code>}</div>
+        </div>
+        <p>{details}</p>
         <div className="actions">
           {!installed ? <Button kind="primary" icon={ArrowDownToLine} onClick={() => navigate('components')}>Установить Zapret</Button>
             : running ? <Button kind="primary" icon={Square} disabled={!!operation}
@@ -110,8 +113,18 @@ export function Overview() {
         <div className="service-row">
           <ArrowDownToLine size={18} aria-hidden /><div><strong>Обновления</strong>
             <small>{updates.length ? updates.map(({ id }) => componentNames[id]).join(', ') : 'Текущий канал · ' + (state.general.channel === 'stable' ? 'стабильный' : 'предварительный')}</small></div>
-          <Status tone={updates.length ? 'warn' : 'muted'}>{updates.length ? `Доступно: ${updates.length}`
-            : ctx.preview || components.zapret.available || components.manager.available || components.telegram.available ? 'Нет обновлений' : 'Не проверены'}</Status>
+          {(() => {
+            const statuses = [components.zapret.comparisonStatus, components.telegram.comparisonStatus, components.manager.comparisonStatus];
+            const hasError = statuses.some(s => s === 'error');
+            const anyChecked = ctx.preview
+              || statuses.some(s => s && s !== 'unchecked' && s !== 'not-installed')
+              || !!(components.zapret.available || components.manager.available || components.telegram.available);
+            const label = updates.length ? `Доступно: ${updates.length}`
+              : hasError ? 'Ошибка проверки'
+                : anyChecked ? 'Нет обновлений' : 'Не проверены';
+            const statusTone: Tone = updates.length || hasError ? 'warn' : 'muted';
+            return <Status tone={statusTone}>{label}</Status>;
+          })()}
           <Button kind="quiet" disabled={!!operation} onClick={updates.length ? () => navigate('components') : send({ operation: 'checkUpdates', payload: {} })}>
             {updates.length ? 'Открыть' : 'Проверить'}</Button>
         </div>

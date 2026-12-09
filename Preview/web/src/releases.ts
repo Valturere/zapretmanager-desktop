@@ -47,13 +47,19 @@ export function latestCompatible(releases: ZapretRelease[], channel: UpdateChann
 export function availableUpdates({ components }: Snapshot) {
   const { zapret } = components;
   const result = [];
-  if (zapret.installation && zapret.available?.compatibility.supported &&
-      (releaseOrder(zapret.available, zapret.installation.version) ?? 0) > 0) {
+  const zapretHasUpdate = zapret.updateAvailable !== undefined
+    ? zapret.updateAvailable
+    : !!(zapret.installation && zapret.available?.compatibility.supported &&
+        (releaseOrder(zapret.available, zapret.installation.version) ?? 0) > 0);
+  if (zapretHasUpdate && zapret.available) {
     result.push({ id: 'zapret' as const, version: zapret.available.version });
   }
   for (const id of ['telegram', 'manager'] as const) {
     const component = components[id];
-    if (component.installed && isNewer(component.available, component.installed)) {
+    const hasUpdate = component.updateAvailable !== undefined
+      ? component.updateAvailable
+      : !!(component.installed && isNewer(component.available, component.installed));
+    if (hasUpdate && component.available) {
       result.push({ id, version: component.available });
     }
   }

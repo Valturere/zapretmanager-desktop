@@ -167,10 +167,20 @@ Windows-приложение для установки, обновления, з
 
 Это относится именно к файлам zapret, а не к интерфейсу `ZapretManager`.
 
-## Основа проекта
+## Используемые проекты и лицензии
 
-- сборка Flowseal: [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
-- оригинальный проект zapret: [bol-van/zapret](https://github.com/bol-van/zapret)
+**ZapretManager — независимый проект и не является официальной частью Flowseal или Zapret.**
+
+Внешние проекты, с которыми взаимодействует ZapretManager (загружаются отдельно из официальных репозиториев):
+
+- [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) — управляемая сборка Zapret (MIT)
+- [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) — Telegram Proxy (MIT)
+- [bol-van/zapret](https://github.com/bol-van/zapret) — оригинальный проект Zapret (MIT)
+- [bol-van/zapret2](https://github.com/bol-van/zapret2) — ядро второго поколения (MIT)
+- [basil00/WinDivert](https://github.com/basil00/WinDivert) — сетевой драйвер в составе внешней сборки (LGPL-3.0 / GPL-2.0)
+- [hyperion-cs/dpi-checkers](https://github.com/hyperion-cs/dpi-checkers) — набор тестовых целей TCP 16–20 (Apache-2.0)
+
+Полный перечень лицензий включённых библиотек (React, Lucide, .NET 10, WebView2 SDK, адаптированные компоненты FrameFlow по GPL-3.0) и внешних проектов приведён в [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) и доступен офлайн внутри окна «О программе → Лицензии».
 
 ## Полезные инструменты
 

@@ -26,12 +26,20 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private readonly ComponentStateService _stateService = new();
     private readonly ProbeHistoryService _probeHistory = new(settingsService.SettingsDirectory);
     private readonly List<DiagnosticCheck> _checks = [];
+    private readonly object _diagnosticsGate = new();
     private readonly List<Activity> _activity = [];
+    private int _diagnosticsCompleted;
+    private int _diagnosticsTotal;
+    private string? _diagnosticsCurrentCheck;
+    private string _diagnosticsStatus = "idle";
     private AppSettings _settings = new();
     private ZapretInstallation? _installation;
     private ZapretReleaseCatalog.Release? _available;
     private TgWsProxyReleaseInfo? _telegramAvailable;
     private ManagerUpdateInfo? _managerAvailable;
+    private string? _zapretCheckError;
+    private string? _telegramCheckError;
+    private string? _managerCheckError;
     private DiagnosticsReport? _lastDiagnosticsReport;
     private ServiceStatusInfo _service = new();
     private string? _selected;
@@ -43,12 +51,16 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private string? _lastNotifiedManagerVersion;
     private int _noticeSerial;
     private NoticeMessage? _lastNotice;
+    private string? _flowsealRecoveryError;
+    private string? _flowsealRecoveryDetails;
 
     public bool CloseToTray => _settings.CloseToTrayEnabled;
     public bool MinimizeToTray => _settings.MinimizeToTrayEnabled;
     public bool DiagnosticsRunning { get; private set; }
     public bool HasCriticalStartupError { get; private set; }
     public string? CriticalStartupError { get; private set; }
+    public bool HasBlockedFlowsealRecovery => !string.IsNullOrWhiteSpace(_flowsealRecoveryError);
+    public string? BlockedFlowsealRecoveryMessage => _flowsealRecoveryError;
     public string? Operation { get; set; }
     public Func<bool>? IsWindowVisibleProvider { get; set; }
     public event Action? Changed;
@@ -59,11 +71,15 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         DateTime.UtcNow - (_settings.LastAutomaticUpdateCheckUtc ?? DateTime.MinValue) >= TimeSpan.FromHours(
             _settings.UpdateCheckIntervalValue switch { "1h" => 1, "6h" => 6, "12h" => 12, "24h" => 24, _ => 2 });
 
-    public void Initialize()
+    public void Initialize(string? activeUpdateTransactionId = null)
     {
         if (_ready) return;
         try
         {
+            if (!isolated)
+            {
+                settingsService.EnsureLegacySnapshotOnStartup();
+            }
             _settings = settingsService.LoadForMigration();
         }
         catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
@@ -77,12 +93,48 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         _settings.CustomTargetGroups ??= [];
         _settings.SelectedTargetGroupKeys ??= [];
 
+        if (DnsService.IsRemovedLegacyProfileKey(_settings.PreferredDnsProfileKey))
+        {
+            const string removedDnsNotice = "Встроенный профиль XBOX DNS удалён, так как сервис больше не работает. Фактические настройки DNS Windows не изменялись — при необходимости выберите другой профиль на вкладке «Сеть».";
+            Log(removedDnsNotice, "warn");
+            PushNotice(removedDnsNotice, "warn");
+        }
+
         if (!string.IsNullOrWhiteSpace(_settings.LastInstallationPath))
         {
             if (!isolated)
             {
-                try { _updates.RecoverIncompleteTransactionIfNeeded(_settings.LastInstallationPath); }
-                catch { }
+                try
+                {
+                    var recovery = _updates.RecoverIncompleteTransaction(_settings.LastInstallationPath);
+                    if (recovery.IsBlocked)
+                    {
+                        _flowsealRecoveryError = recovery.Message ?? "Обнаружена незавершённая операция Zapret. Восстановление требуется до дальнейших действий.";
+                        _flowsealRecoveryDetails = recovery.Details;
+                        _checks.Add(new DiagnosticCheck(
+                            "Аварийное восстановление Zapret",
+                            "error",
+                            _flowsealRecoveryError,
+                            Action: _flowsealRecoveryDetails));
+                        Log(_flowsealRecoveryError, "error");
+                        PushNotice(_flowsealRecoveryError, "error");
+                    }
+                    else if (recovery.Recovered && !string.IsNullOrWhiteSpace(recovery.Message))
+                    {
+                        Log(recovery.Message, "warn");
+                        PushNotice(recovery.Message, "warn");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _flowsealRecoveryError = "Ошибка аварийного восстановления Zapret: " + ex.Message;
+                    _checks.Add(new DiagnosticCheck(
+                        "Аварийное восстановление Zapret",
+                        "error",
+                        _flowsealRecoveryError));
+                    Log(_flowsealRecoveryError, "error");
+                    PushNotice(_flowsealRecoveryError, "error");
+                }
             }
 
             _installation = _discovery.TryLoad(_settings.LastInstallationPath, out var error);
@@ -95,6 +147,28 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException or UnauthorizedAccessException)
             {
                 _checks.Add(new DiagnosticCheck("Восстановление IPSet", "error", ex.Message, Repair: "recoverIpSet", RepairLabel: "Восстановить IPSet"));
+            }
+        }
+
+        if (!isolated && !string.IsNullOrWhiteSpace(Environment.ProcessPath))
+        {
+            var managerRecovery = _managerUpdates.InspectInterruptedTransactions(
+                Environment.ProcessPath,
+                activeTransactionId: activeUpdateTransactionId,
+                currentDisplayVersion: GetManagerDisplayVersion());
+            if (!string.IsNullOrWhiteSpace(managerRecovery.NoticeMessage))
+            {
+                var tone = managerRecovery.NoticeTone ?? "warn";
+                Log(managerRecovery.NoticeMessage, tone);
+                PushNotice(managerRecovery.NoticeMessage, tone);
+                if (managerRecovery.HasBlockedTransaction)
+                {
+                    _checks.Add(new DiagnosticCheck(
+                        "Обновление ZapretManager",
+                        tone,
+                        managerRecovery.NoticeMessage,
+                        Action: managerRecovery.DiagnosticDetails));
+                }
             }
         }
 
@@ -138,6 +212,44 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             ? Path.GetDirectoryName(Path.GetFullPath(Environment.ProcessPath)) ?? AppContext.BaseDirectory
             : AppContext.BaseDirectory;
 
+        DiagnosticCheck[] checksCopy;
+        int diagDone;
+        int diagTotal;
+        string? diagCurrent;
+        string diagStatus;
+        bool diagBusy;
+        lock (_diagnosticsGate)
+        {
+            checksCopy = [.. _checks];
+            diagDone = _diagnosticsCompleted;
+            diagTotal = _diagnosticsTotal;
+            diagCurrent = _diagnosticsCurrentCheck;
+            diagStatus = _diagnosticsStatus;
+            diagBusy = DiagnosticsRunning;
+        }
+
+        var telegramInstalledVersion = executable is null ? null : telegramService.GetInstalledVersion(executable) ?? "неизвестно";
+        var managerInstalledVersion = GetManagerDisplayVersion();
+
+        var zapretComparison = EvaluateComponentComparison(
+            isInstalled: installation is not null,
+            installedVersion: installation?.Version,
+            availableVersion: _available?.Version,
+            candidateCompatible: _available?.Archive is not null && _available.Generation is not null,
+            checkError: _zapretCheckError);
+        var telegramComparison = EvaluateComponentComparison(
+            isInstalled: executable is not null,
+            installedVersion: telegramInstalledVersion,
+            availableVersion: _telegramAvailable?.LatestVersion,
+            candidateCompatible: !string.IsNullOrWhiteSpace(_telegramAvailable?.LatestVersion),
+            checkError: _telegramCheckError);
+        var managerComparison = EvaluateComponentComparison(
+            isInstalled: true,
+            installedVersion: managerInstalledVersion,
+            availableVersion: _managerAvailable?.LatestVersion,
+            candidateCompatible: !string.IsNullOrWhiteSpace(_managerAvailable?.LatestVersion),
+            checkError: _managerCheckError);
+
         return new
         {
             zapret = runState,
@@ -154,18 +266,27 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                     installation = Installation(installation),
                     backup = Installation(backup),
                     available = _available is null ? null : Release(_available),
-                    path = installation?.RootPath ?? string.Empty
+                    path = installation?.RootPath ?? string.Empty,
+                    updateAvailable = zapretComparison.UpdateAvailable,
+                    comparisonStatus = zapretComparison.Status,
+                    checkError = zapretComparison.Error
                 },
                 telegram = new Component(
-                    executable is null ? null : telegramService.GetInstalledVersion(executable) ?? "неизвестно",
+                    telegramInstalledVersion,
                     _telegramAvailable?.LatestVersion ?? "",
                     executable is not null && File.Exists(executable + ".old") ? "резервная копия" : null,
-                    executable ?? ""),
+                    executable ?? "",
+                    telegramComparison.UpdateAvailable,
+                    telegramComparison.Status,
+                    telegramComparison.Error),
                 manager = new Component(
-                    GetManagerDisplayVersion(),
+                    managerInstalledVersion,
                     _managerAvailable?.LatestVersion ?? "",
                     null,
-                    managerDir)
+                    managerDir,
+                    managerComparison.UpdateAvailable,
+                    managerComparison.Status,
+                    managerComparison.Error)
             },
             suppressedZapretReleases = NotificationWatermarks(),
             targetGroups = BuildTargetGroupsSnapshot(),
@@ -203,7 +324,15 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             lists = new { targets = "", include = "", exclude = "", subnets = "", ipset = "", hosts = "" },
             runs = _runs,
             probeHistory = _historyRuns.ToArray(),
-            diagnostic = new { busy = DiagnosticsRunning, done = _checks.Count, checks = _checks.ToArray() },
+            diagnostic = new
+            {
+                busy = diagBusy,
+                done = diagDone,
+                total = diagTotal > 0 ? diagTotal : checksCopy.Length,
+                currentCheck = diagCurrent,
+                status = diagStatus,
+                checks = checksCopy
+            },
             activity = _activity.ToArray(),
             logs = _activity.Select(item => $"{item.Time} {item.Text}").ToArray(),
             operation = Operation,
@@ -283,6 +412,9 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             case "readTelegramLog":
                 Read<Empty>(payload);
                 return ReadTelegramLog();
+            case "readLicenses":
+                Read<Empty>(payload);
+                return ReadEmbeddedLicenses();
             case "openTelegramLink":
                 Read<Empty>(payload);
                 OpenTelegramProxyLink();
@@ -334,6 +466,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             {
                 var preview = _settings.ZapretUpdateChannel == "preview";
                 _available = await _catalog.GetChannelCandidateAsync(preview, token);
+                _zapretCheckError = null;
                 Log($"Доступный релиз Zapret: {_available.Version}.");
 
                 // Clear watermark automatically when a newer release than the suppressed watermark appears.
@@ -365,7 +498,9 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                errors.Add($"Zapret ({DialogService.GetShortDisplayMessage(ex, "ошибка")})");
+                var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
+                _zapretCheckError = shortErr;
+                errors.Add($"Zapret ({shortErr})");
                 if (!checkAll) throw;
             }
         }
@@ -381,6 +516,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 {
                     var installedVersion = proxy.GetInstalledVersion(executable);
                     _telegramAvailable = await proxy.GetReleaseInfoAsync(installedVersion, token);
+                    _telegramCheckError = null;
                     Log($"Доступный релиз TG WS Proxy: {_telegramAvailable.LatestVersion}.");
                     if (executable is not null && _telegramAvailable.IsUpdateAvailable)
                     {
@@ -394,7 +530,9 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    errors.Add($"TG WS Proxy ({DialogService.GetShortDisplayMessage(ex, "ошибка")})");
+                    var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
+                    _telegramCheckError = shortErr;
+                    errors.Add($"TG WS Proxy ({shortErr})");
                     if (!checkAll) throw;
                 }
             }
@@ -405,6 +543,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             try
             {
                 _managerAvailable = await _managerUpdates.GetUpdateInfoAsync(GetManagerDisplayVersion(), token);
+                _managerCheckError = null;
                 Log($"Доступный релиз ZapretManager: {_managerAvailable.LatestVersion}.");
                 if (_managerAvailable.IsUpdateAvailable)
                 {
@@ -418,7 +557,9 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                errors.Add($"ZapretManager ({DialogService.GetShortDisplayMessage(ex, "ошибка")})");
+                var shortErr = DialogService.GetShortDisplayMessage(ex, "ошибка");
+                _managerCheckError = shortErr;
+                errors.Add($"ZapretManager ({shortErr})");
                 if (!checkAll) throw;
             }
         }
@@ -493,12 +634,14 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         else if (request.Action == "remove")
         {
             EnsureLiveOperation();
+            EnsureNoBlockedFlowsealRecovery();
             await DeleteZapretInstallationAsync(request.KeepUserData == true, token);
             return null;
         }
         else if (request.Action is "install" or "manual" or "update" or "reinstall" or "rollback")
         {
             EnsureLiveOperation();
+            EnsureNoBlockedFlowsealRecovery();
             ReadRuntime();
             if (request.Path is not null || (request.Action != "manual" && request.Tag is not null))
             {
@@ -573,7 +716,8 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
                             priorState,
                             request.ReplacementProfile,
                             token,
-                            release.Archive.Digest);
+                            release.Archive.Digest,
+                            operationKind: request.Action);
                     }
                 }
             }
@@ -632,6 +776,12 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
 
         if (request.Action is "attach" or "discover")
         {
+            if (_installation is not null &&
+                !string.Equals(_installation.RootPath, _settings.LastInstallationPath, StringComparison.OrdinalIgnoreCase))
+            {
+                _flowsealRecoveryError = null;
+                _flowsealRecoveryDetails = null;
+            }
             ResetSelection();
         }
 
@@ -639,16 +789,17 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         _runs.Clear();
         LoadPersistedProbeHistory();
 
+        var connected = RequireInstallation();
         if ((request.Action is "manual" or "rollback") && _available?.Archive is not null &&
-            ReleaseVersion.IsNewer(_available.Version, _installation.Version))
+            ReleaseVersion.IsNewer(_available.Version, connected.Version))
         {
             if (_settings.ZapretUpdateChannel == "preview") _settings.ZapretPreviewNotificationWatermark = _available.Version;
             else _settings.ZapretStableNotificationWatermark = _available.Version;
         }
 
-        _settings.LastInstallationPath = _installation.RootPath;
+        _settings.LastInstallationPath = connected.RootPath;
         settingsService.SaveMigrated(_settings);
-        Log($"Подключён Zapret {_installation.Version}.");
+        Log($"Подключён Zapret {connected.Version}.");
         return null;
     }
 
@@ -714,6 +865,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private async Task StartAsync(Start request, CancellationToken token)
     {
         EnsureLiveOperation();
+        EnsureNoBlockedFlowsealRecovery();
         var installation = RequireInstallation();
         var profile = RequireProfile(request.Profile ?? _selected);
         if (TcpProbeIpSetScope.HasPending(installation))
@@ -732,6 +884,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private async Task StopAsync(CancellationToken token)
     {
         EnsureLiveOperation();
+        EnsureNoBlockedFlowsealRecovery();
         var installation = RequireInstallation();
         ReadRuntime();
         if (_service.IsRunning)
@@ -751,6 +904,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private async Task RestartActiveZapretAsync(CancellationToken token)
     {
         EnsureLiveOperation();
+        EnsureNoBlockedFlowsealRecovery();
         var installation = RequireInstallation();
         if (TcpProbeIpSetScope.HasPending(installation))
         {
@@ -796,6 +950,7 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
     private async Task SetServiceAsync(Service request)
     {
         EnsureLiveOperation();
+        EnsureNoBlockedFlowsealRecovery();
         var installation = RequireInstallation();
         ReadRuntime();
         if (_service.IsInstalled && !OwnsService(installation, _service))
@@ -827,72 +982,166 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
 
     private async Task RunDiagnosticsAsync(CancellationToken token)
     {
-        DiagnosticsRunning = true;
-        _checks.Clear();
-        _lastDiagnosticsReport = null;
+        var installation = _installation;
+        var hasBlockedRecovery = !string.IsNullOrWhiteSpace(_flowsealRecoveryError);
+        var preChecks = new List<DiagnosticCheck>();
+
+        if (hasBlockedRecovery)
+        {
+            preChecks.Add(new DiagnosticCheck(
+                "Аварийное восстановление Zapret",
+                "error",
+                _flowsealRecoveryError!,
+                Action: _flowsealRecoveryDetails));
+        }
+
+        if (installation is not null)
+        {
+            var validation = _discovery.ValidateInstallation(installation.RootPath);
+            if (!validation.IsCompatible)
+            {
+                preChecks.Add(new DiagnosticCheck("Целостность сборки Zapret", "error", validation.PrimaryMessage));
+            }
+
+            if (TcpProbeIpSetScope.HasPending(installation))
+            {
+                preChecks.Add(new DiagnosticCheck(
+                    "Восстановление IPSet",
+                    "error",
+                    "Обнаружена незавершённая временная подмена IPSet после проверки TCP 16–20.",
+                    Repair: "recoverIpSet",
+                    RepairLabel: "Восстановить IPSet"));
+            }
+        }
+
+        var preCheckCount = preChecks.Count;
+        var plannedTotal = preCheckCount + DiagnosticsService.GetPlannedCheckCount(installation);
+
+        lock (_diagnosticsGate)
+        {
+            DiagnosticsRunning = true;
+            _checks.Clear();
+            _checks.AddRange(preChecks);
+            _lastDiagnosticsReport = null;
+            _diagnosticsCompleted = preCheckCount;
+            _diagnosticsTotal = plannedTotal;
+            _diagnosticsCurrentCheck = "Подготовка проверок…";
+            _diagnosticsStatus = "running";
+        }
         Changed?.Invoke();
+
+        var progress = new DirectProgress<DiagnosticsProgressUpdate>(update =>
+        {
+            lock (_diagnosticsGate)
+            {
+                if (update.TotalChecks > 0)
+                {
+                    _diagnosticsTotal = preCheckCount + update.TotalChecks;
+                }
+
+                _diagnosticsCompleted = Math.Min(_diagnosticsTotal, preCheckCount + update.CompletedChecks);
+                if (!string.IsNullOrWhiteSpace(update.StatusText))
+                {
+                    _diagnosticsCurrentCheck = update.StatusText;
+                }
+
+                if (update.Item is { } item)
+                {
+                    var converted = ToDiagnosticCheck(item, repair: null, repairLabel: null);
+                    var existingIndex = _checks.FindIndex(c => string.Equals(c.Name, converted.Name, StringComparison.OrdinalIgnoreCase));
+                    if (existingIndex >= 0) _checks[existingIndex] = converted;
+                    else _checks.Add(converted);
+                }
+            }
+
+            Changed?.Invoke();
+        });
+
         try
         {
-            if (_installation is not null)
+            var diagnostics = await new DiagnosticsService().RunAsync(installation, progress, token);
+            lock (_diagnosticsGate)
             {
-                var validation = _discovery.ValidateInstallation(_installation.RootPath);
-                if (!validation.IsCompatible)
+                _lastDiagnosticsReport = diagnostics;
+                foreach (var item in diagnostics.Items)
                 {
-                    _checks.Add(new DiagnosticCheck("Целостность сборки Zapret", "error", validation.PrimaryMessage));
-                }
-
-                if (TcpProbeIpSetScope.HasPending(_installation))
-                {
-                    _checks.Add(new DiagnosticCheck(
-                        "Восстановление IPSet",
-                        "error",
-                        "Обнаружена незавершённая временная подмена IPSet после проверки TCP 16–20.",
-                        Repair: "recoverIpSet",
-                        RepairLabel: "Восстановить IPSet"));
-                }
-            }
-
-            var diagnostics = await new DiagnosticsService().RunAsync(_installation, cancellationToken: token);
-            _lastDiagnosticsReport = diagnostics;
-            foreach (var item in diagnostics.Items)
-            {
-                string? repair = null;
-                string? repairLabel = null;
-                if (item.Title == "TCP timestamps" && diagnostics.NeedsTcpTimestampFix)
-                {
-                    repair = "fixTcpTimestamps";
-                    repairLabel = "Включить TCP timestamps";
-                }
-                else if (item.Title == "WinDivert" && diagnostics.HasStaleWinDivert)
-                {
-                    repair = "removeStaleWinDivert";
-                    repairLabel = "Удалить остаточный WinDivert";
-                }
-                else if (item.Title == "Конфликтующие bypass-службы" && diagnostics.ConflictingServices.Count > 0)
-                {
-                    repair = "removeConflictingServices";
-                    repairLabel = "Удалить конфликтующие службы";
-                }
-
-                _checks.Add(new DiagnosticCheck(
-                    item.Title,
-                    item.Severity switch
+                    string? repair = null;
+                    string? repairLabel = null;
+                    if (item.Title == "TCP timestamps" && diagnostics.NeedsTcpTimestampFix)
                     {
-                        DiagnosticsSeverity.Success => "ok",
-                        DiagnosticsSeverity.Warning => "warn",
-                        _ => "error"
-                    },
-                    item.Message,
-                    Action: item.Details,
-                    Repair: repair,
-                    RepairLabel: repairLabel));
+                        repair = "fixTcpTimestamps";
+                        repairLabel = "Включить TCP timestamps";
+                    }
+                    else if (item.Title == "WinDivert" && diagnostics.HasStaleWinDivert)
+                    {
+                        repair = "removeStaleWinDivert";
+                        repairLabel = "Удалить остаточный WinDivert";
+                    }
+                    else if (item.Title == "Конфликтующие bypass-службы" && diagnostics.ConflictingServices.Count > 0)
+                    {
+                        repair = "removeConflictingServices";
+                        repairLabel = "Удалить конфликтующие службы";
+                    }
+
+                    var finalized = ToDiagnosticCheck(item, repair, repairLabel);
+                    var existingIndex = _checks.FindIndex(c => string.Equals(c.Name, finalized.Name, StringComparison.OrdinalIgnoreCase));
+                    if (existingIndex >= 0) _checks[existingIndex] = finalized;
+                    else _checks.Add(finalized);
+                }
+
+                _diagnosticsCompleted = _checks.Count;
+                _diagnosticsTotal = Math.Max(_diagnosticsTotal, _checks.Count);
+                _diagnosticsCurrentCheck = null;
+                _diagnosticsStatus = "complete";
             }
+
             Log("Диагностика завершена.");
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_diagnosticsGate)
+            {
+                _diagnosticsCurrentCheck = null;
+                _diagnosticsStatus = "cancelled";
+            }
+            throw;
+        }
+        catch
+        {
+            lock (_diagnosticsGate)
+            {
+                _diagnosticsCurrentCheck = null;
+                _diagnosticsStatus = "error";
+            }
+            throw;
         }
         finally
         {
-            DiagnosticsRunning = false;
+            lock (_diagnosticsGate)
+            {
+                DiagnosticsRunning = false;
+            }
+            Changed?.Invoke();
         }
+    }
+
+    private static DiagnosticCheck ToDiagnosticCheck(DiagnosticsCheckItem item, string? repair, string? repairLabel)
+        => new(
+            item.Title,
+            item.Severity switch
+            {
+                DiagnosticsSeverity.Success => "ok",
+                DiagnosticsSeverity.Warning => "warn",
+                _ => "error"
+            },
+            item.Message,
+            Action: item.Details,
+            Repair: repair,
+            RepairLabel: repairLabel);
+
+    private sealed class DirectProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
     }
 
     private void OpenComponentFolder(string id)
@@ -1113,6 +1362,14 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         if (isolated) throw new InvalidOperationException("Системные действия отключены при запуске с отдельной папкой настроек.");
     }
 
+    private void EnsureNoBlockedFlowsealRecovery()
+    {
+        if (!string.IsNullOrWhiteSpace(_flowsealRecoveryError))
+        {
+            throw new InvalidOperationException(_flowsealRecoveryError);
+        }
+    }
+
     private void ReadRuntime()
     {
         _service = isolated ? new ServiceStatusInfo() : _services.GetStatus();
@@ -1214,8 +1471,78 @@ internal sealed partial class DesktopSession(AppSettingsService settingsService,
         string? ReplacementProfile,
         bool? KeepUserData);
     private sealed record UpdateCheck(string? Id, bool? Automatic);
+    internal static ComponentComparison EvaluateComponentComparison(
+        bool isInstalled,
+        string? installedVersion,
+        string? availableVersion,
+        bool candidateCompatible,
+        string? checkError)
+    {
+        if (!isInstalled)
+        {
+            return new ComponentComparison(false, "not-installed", checkError);
+        }
+
+        if (!string.IsNullOrWhiteSpace(checkError))
+        {
+            return new ComponentComparison(false, "error", checkError);
+        }
+
+        if (string.IsNullOrWhiteSpace(availableVersion))
+        {
+            return new ComponentComparison(false, "unchecked", null);
+        }
+
+        var installed = ReleaseVersion.Parse(installedVersion);
+        var available = ReleaseVersion.Parse(availableVersion);
+        if (installed is null || available is null)
+        {
+            return new ComponentComparison(false, "unknown", null);
+        }
+
+        var order = available.CompareTo(installed);
+        if (order > 0)
+        {
+            return candidateCompatible
+                ? new ComponentComparison(true, "update-available", null)
+                : new ComponentComparison(false, "up-to-date", null);
+        }
+
+        return order == 0
+            ? new ComponentComparison(false, "up-to-date", null)
+            : new ComponentComparison(false, "ahead", null);
+    }
+
+    internal static object ReadEmbeddedLicenses()
+    {
+        return new
+        {
+            notices = ReadEmbeddedText("DesktopAssets.THIRD-PARTY-NOTICES.md")
+                ?? "Файл THIRD-PARTY-NOTICES.md не найден во встроенных ресурсах.",
+            gpl3 = ReadEmbeddedText("DesktopAssets.FrameFlow-LICENSE.txt")
+                ?? "Текст GNU GPL v3.0 (FrameFlow) не найден во встроенных ресурсах."
+        };
+    }
+
+    private static string? ReadEmbeddedText(string resourceName)
+    {
+        using var stream = typeof(DesktopSession).Assembly.GetManifestResourceStream(resourceName);
+        if (stream is null) return null;
+        using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
+    internal sealed record ComponentComparison(bool UpdateAvailable, string Status, string? Error);
+
     private sealed record FolderRequest([property: JsonRequired] string Id);
-    private sealed record Component(string? Installed, string Available, string? Previous, string Path);
+    private sealed record Component(
+        string? Installed,
+        string Available,
+        string? Previous,
+        string Path,
+        bool UpdateAvailable,
+        string ComparisonStatus,
+        string? CheckError);
     private sealed record Engine(int Generation, string Executable, bool Lua, Capabilities? Capabilities);
     private sealed record Capabilities(bool YoutubeWs, bool AdvancedGameFilter);
     private sealed record Compatibility(bool Supported, string? Reason);

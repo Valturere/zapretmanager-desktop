@@ -6,7 +6,7 @@ namespace ZapretManager.Models;
 
 internal sealed partial record ReleaseVersion(Version Core, string[] Prerelease) : IComparable<ReleaseVersion>
 {
-    [GeneratedRegex(@"^[vV]?(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-(?<suffix>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+    [GeneratedRegex(@"^[vV]?(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?)(?:-(?<suffix>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
         RegexOptions.CultureInvariant)]
     private static partial Regex TagPattern();
 
@@ -16,10 +16,17 @@ internal sealed partial record ReleaseVersion(Version Core, string[] Prerelease)
     public static ReleaseVersion? Parse(string? value)
     {
         var match = TagPattern().Match(value?.Trim() ?? string.Empty);
-        if (!match.Success || !Version.TryParse(match.Groups["core"].Value, out var core))
+        if (!match.Success || !Version.TryParse(match.Groups["core"].Value, out var parsedCore))
         {
             return null;
         }
+
+        // Normalize 3-part and 4-part numeric cores so 1.12.0 == 1.12.0.0 and 1.11.4.0 < 1.12.0.
+        var core = new Version(
+            parsedCore.Major,
+            parsedCore.Minor,
+            Math.Max(0, parsedCore.Build),
+            Math.Max(0, parsedCore.Revision));
 
         var suffix = match.Groups["suffix"].Value;
         var compact = CompactPrereleasePattern().Match(suffix);

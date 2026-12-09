@@ -43,7 +43,7 @@ export function Diagnostics() {
   const warnings = visible.filter(check => check.tone !== 'ok');
   const passed = visible.filter(check => check.tone === 'ok');
   const errors = warnings.filter(check => check.tone === 'error').length;
-  const total = ctx.preview ? checks.length + (state.zapret === 'error' ? 1 : 0) : visible.length;
+  const total = diagnostic.total ?? (ctx.preview ? checks.length + (state.zapret === 'error' ? 1 : 0) : visible.length);
 
   function report() {
     openReport(ctx, 'Отчёт диагностики', ['ZapretManager · диагностика', '',
@@ -66,7 +66,11 @@ export function Diagnostics() {
         onClick={() => dispatch({ operation: 'runDiagnostics', payload: {} })}>{visible.length ? 'Проверить снова' : 'Запустить диагностику'}</Button>
     </PageHeader>
     {diagnostic.busy && <div className="diagnostic-progress">
-      <span>Выполняется проверка · {diagnostic.done} из {total}</span><Progress done={diagnostic.done} total={total} label="Диагностика" />
+      <div className="diagnostic-progress-head">
+        <span>Проверено {diagnostic.done} из {total}</span>
+        {diagnostic.currentCheck && <small className="diagnostic-current">{diagnostic.currentCheck}</small>}
+      </div>
+      <Progress done={diagnostic.done} total={total} label="Диагностика" />
     </div>}
     {!visible.length && !diagnostic.busy && <div className="diagnostic-empty">
       <strong>Диагностика ещё не проводилась</strong><p>Запустите проверку, чтобы увидеть состояние системы и сетевого окружения.</p>
@@ -76,10 +80,14 @@ export function Diagnostics() {
       <span data-tone={warnings.length > errors ? 'warn' : undefined}><AlertTriangle size={16} aria-hidden /><strong>{warnings.length - errors}</strong> предупреждения</span>
       <span data-tone={errors ? 'error' : undefined}><CircleX size={16} aria-hidden /><strong>{errors}</strong> ошибок</span>
     </div>}
-    {!!warnings.length && <section className="diagnostic-group">
+    {diagnostic.busy && !!visible.length && <section className="diagnostic-group">
+      <h2>Ход проверки</h2>
+      <ul>{visible.map(check => <CheckRow key={check.name} check={check} ctx={ctx} disabled />)}</ul>
+    </section>}
+    {!diagnostic.busy && !!warnings.length && <section className="diagnostic-group">
       <h2>Требуют внимания</h2><ul>{warnings.map(check => <CheckRow key={check.name} check={check} ctx={ctx} disabled={!!state.operation || diagnostic.busy} />)}</ul>
     </section>}
-    {!!passed.length && <section className="diagnostic-group">
+    {!diagnostic.busy && !!passed.length && <section className="diagnostic-group">
       <h2>Пройденные проверки</h2><ul>{passed.map(check => <CheckRow key={check.name} check={check} ctx={ctx} disabled={!!state.operation || diagnostic.busy} />)}</ul>
     </section>}
     <section className="diagnostic-group maintenance">

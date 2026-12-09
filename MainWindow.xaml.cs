@@ -653,7 +653,6 @@ public partial class MainWindow : Window
         dnsMenuItem.DropDownItems.Add(dnsSettingsItem);
         dnsMenuItem.DropDownItems.Add(new Forms.ToolStripSeparator());
         AddDnsMenuItem(dnsMenuItem, "Системный (DHCP)", DnsService.SystemProfileKey, currentDnsProfileKey, viewModel);
-        AddDnsMenuItem(dnsMenuItem, "XBOX DNS", DnsService.XboxProfileKey, currentDnsProfileKey, viewModel);
         AddDnsMenuItem(dnsMenuItem, "Cloudflare DNS", DnsService.CloudflareProfileKey, currentDnsProfileKey, viewModel);
         AddDnsMenuItem(dnsMenuItem, "Google DNS", DnsService.GoogleProfileKey, currentDnsProfileKey, viewModel);
         AddDnsMenuItem(dnsMenuItem, "Quad9 DNS", DnsService.Quad9ProfileKey, currentDnsProfileKey, viewModel);

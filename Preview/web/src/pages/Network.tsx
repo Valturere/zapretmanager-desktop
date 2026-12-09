@@ -13,7 +13,7 @@ const dns = [
   { value: 'google', label: 'Google · 8.8.8.8' }, { value: 'quad9', label: 'Quad9 · 9.9.9.9' },
   { value: 'adguard', label: 'AdGuard · 94.140.14.14' }, { value: 'custom', label: 'Пользовательский DNS' },
 ];
-const liveDns = dns.filter(option => option.value !== 'adguard').concat({ value: 'xbox', label: 'XBOX DNS' });
+const liveDns = dns.filter(option => option.value !== 'adguard');
 const games = ['Выключен', 'TCP + UDP', 'Только TCP', 'Только UDP'].map((label, index) =>
   ({ label, value: ['off', 'all', 'tcp', 'udp'][index] }));
 const ws = ['Выключен', 'WS Fake', 'WS Disorder', 'WS Disorder 2'].map((label, index) =>
@@ -90,10 +90,18 @@ export function Network() {
     : (state.fakeCandidates ?? []).map(name => ({ value: name, label: name }));
   const ipsetLoaded = ctx.preview ? !!state.lists.ipset.trim() : state.network.ipset === 'loaded';
 
+  const dnsOptions = ctx.preview ? dns : liveDns;
+  const legacyRemovedDns = !ctx.preview && !!draft.dns && !dnsOptions.some(option => option.value === draft.dns);
+  const effectiveDnsOptions = legacyRemovedDns
+    ? [{ value: draft.dns, label: 'Профиль удалён — выберите DNS', disabled: true }, ...dnsOptions]
+    : dnsOptions;
+
   return <div className="page settings-page">
     <PageHeader title="Сеть" description="DNS, фильтрация трафика и списки исключений." />
     <Section title="DNS">
-      <Setting label="DNS-профиль"><Select label="DNS-профиль" value={draft.dns} options={ctx.preview ? dns : liveDns} onChange={value => set('dns', value)} /></Setting>
+      <Setting label="DNS-профиль" hint={legacyRemovedDns ? 'Ранее выбранный встроенный профиль XBOX DNS удалён. Настройки DNS Windows не изменялись — выберите актуальный профиль.' : undefined}>
+        <Select label="DNS-профиль" value={draft.dns} options={effectiveDnsOptions} onChange={value => set('dns', value)} />
+      </Setting>
       {custom && <div className="field-pair">
         <Setting label="Основной DNS"><Input label="Основной DNS" value={draft.primary} error={primaryError}
           placeholder="192.0.2.53" onChange={event => set('primary', event.target.value)} /></Setting>

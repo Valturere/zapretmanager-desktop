@@ -1,11 +1,86 @@
-import { ArrowUpRight, CircleHelp, Github, Zap } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, FileText, Github, Zap } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { LicensesResponse } from '../contract';
 import { sendToHost } from '../contract';
-import type { GeneralSettings, Theme } from '../model';
+import type { GeneralSettings, LinkId, Theme } from '../model';
 import { Button, PageHeader, Section, Setting, Switch } from '../ui/primitives';
+import { ScrollArea } from '../ui/ScrollArea';
 import { Select } from '../ui/Select';
 import { useDraft, useWorkspace } from '../workspace';
 import type { Workspace } from '../workspace';
 import { FormActions } from './form-parts';
+
+const thirdPartyProjects: { id: LinkId; name: string; role: string }[] = [
+  { id: 'flowsealZapret', name: 'Flowseal/zapret-discord-youtube', role: 'Управляемая сборка Zapret' },
+  { id: 'flowsealTelegram', name: 'Flowseal/tg-ws-proxy', role: 'Telegram Proxy' },
+  { id: 'bolvanZapret', name: 'bol-van/zapret', role: 'Оригинальный проект Zapret' },
+  { id: 'bolvanZapret2', name: 'bol-van/zapret2', role: 'Ядро второго поколения' },
+  { id: 'windivert', name: 'basil00/WinDivert', role: 'Используемый upstream сетевой драйвер' },
+  { id: 'hyperion', name: 'hyperion-cs/dpi-checkers', role: 'Набор целей проверки TCP 16–20' },
+];
+
+const previewLicensesFallback: LicensesResponse = {
+  notices: [
+    'ZapretManager — независимый проект и не является официальной частью Flowseal или Zapret.',
+    '',
+    'Включённые компоненты:',
+    '- FrameFlow UI Controls (Select, ScrollArea) — GNU GPL v3.0',
+    '- React / React DOM — MIT License',
+    '- Lucide React — ISC / MIT License',
+    '- Microsoft Edge WebView2 SDK — Microsoft BSD-3-Clause License',
+    '- .NET 10 Runtime — MIT License',
+    '',
+    'Внешние проекты (скачиваются отдельно из официальных репозиториев):',
+    '- Flowseal/zapret-discord-youtube — MIT License',
+    '- Flowseal/tg-ws-proxy — MIT License',
+    '- bol-van/zapret и bol-van/zapret2 — MIT License',
+    '- basil00/WinDivert — GNU LGPL v3.0 / GPL v2.0',
+    '- hyperion-cs/dpi-checkers — Apache License 2.0',
+  ].join('\n'),
+  gpl3: 'GNU General Public License v3.0 — полный текст встроен в production-сборку ZapretManager.exe.',
+};
+
+function LicensesDialogBody({ workspace, close }: { workspace: Workspace; close: () => void }) {
+  const [tab, setTab] = useState<'notices' | 'gpl3'>('notices');
+  const [data, setData] = useState<LicensesResponse | null>(workspace.preview ? previewLicensesFallback : null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (workspace.preview || !workspace.readLicenses) return;
+    let active = true;
+    void workspace.readLicenses()
+      .then(result => { if (active) setData(result); })
+      .catch(err => { if (active) setError(err instanceof Error ? err.message : 'Не удалось прочитать встроенные лицензии.'); });
+    return () => { active = false; };
+  }, [workspace]);
+
+  const text = tab === 'notices' ? data?.notices : data?.gpl3;
+
+  return <>
+    <div className="dialog-content licenses-viewer">
+      <div className="actions licenses-tabs">
+        <Button kind={tab === 'notices' ? 'primary' : 'secondary'} onClick={() => setTab('notices')}>Уведомления и лицензии</Button>
+        <Button kind={tab === 'gpl3' ? 'primary' : 'secondary'} onClick={() => setTab('gpl3')}>GNU GPL v3.0 (FrameFlow UI)</Button>
+      </div>
+      {error ? <p className="muted">{error}</p>
+        : !data ? <p className="muted">Загрузка встроенных уведомлений…</p>
+          : <ScrollArea label="Текст лицензий" className="report-scroll"><pre className="report-text">{text}</pre></ScrollArea>}
+    </div>
+    <footer className="dialog-actions">
+      <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
+      <Button kind="primary" onClick={close}>Закрыть</Button>
+    </footer>
+  </>;
+}
+
+export function openLicenses(workspace: Workspace) {
+  workspace.dialog({
+    title: 'Лицензии и уведомления',
+    description: 'Доступно без подключения к интернету (встроено в ZapretManager).',
+    wide: true,
+    body: close => <LicensesDialogBody workspace={workspace} close={close} />,
+  });
+}
 
 export function about(workspace: Workspace) {
   const version = workspace.state.components.manager.installed || '2.0';
@@ -13,11 +88,34 @@ export function about(workspace: Workspace) {
     title: 'О ZapretManager',
     description: workspace.preview ? 'ZapretManager 2.0 Preview · интерактивный прототип интерфейса.' : `Версия ${version}`,
     body: close => <>
-      <div className="dialog-content about-content"><div className="service-icon"><Zap size={22} aria-hidden /></div>
-        <div><strong>ZapretManager {version}</strong><p className="muted">React · TypeScript · WebView2 · .NET 10</p></div></div>
+      <div className="dialog-content about-dialog">
+        <div className="about-content">
+          <div className="service-icon"><Zap size={22} aria-hidden /></div>
+          <div>
+            <strong>ZapretManager {version}</strong>
+            <p className="muted">React · TypeScript · WebView2 · .NET 10</p>
+          </div>
+        </div>
+        <p className="about-disclaimer">
+          ZapretManager — независимый проект и не является официальной частью Flowseal или Zapret.
+        </p>
+        <section className="about-projects" aria-label="Используемые проекты">
+          <h3>Используемые проекты</h3>
+          <ul>
+            {thirdPartyProjects.map(project => <li key={project.id}>
+              <div>
+                <strong>{project.name}</strong>
+                <span>{project.role}</span>
+              </div>
+              <Button kind="quiet" icon={ArrowUpRight} aria-label={`Открыть ${project.name}`}
+                onClick={() => sendToHost({ type: 'openLink', id: project.id })}>Открыть</Button>
+            </li>)}
+          </ul>
+        </section>
+      </div>
       <footer className="dialog-actions">
         <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
-        <Button icon={ArrowUpRight} onClick={() => sendToHost({ type: 'openLink', id: 'license' })}>Лицензия</Button>
+        <Button icon={FileText} onClick={() => openLicenses(workspace)}>Лицензии</Button>
         <Button kind="primary" onClick={close}>Закрыть</Button>
       </footer>
     </>,
@@ -70,9 +168,9 @@ export function Settings() {
         onChange={value => set('channel', value as GeneralSettings['channel'])} /></Setting>
     </Section>
     <Section title="Приложение" hint={ctx.preview ? 'ZapretManager 2.0 Preview' : undefined}>
-      <Setting label="Исходный код и лицензия"><div className="actions">
+      <Setting label="Исходный код и лицензии"><div className="actions">
         <Button icon={Github} onClick={() => sendToHost({ type: 'openLink', id: 'project' })}>GitHub</Button>
-        <Button icon={ArrowUpRight} onClick={() => sendToHost({ type: 'openLink', id: 'license' })}>Лицензия</Button>
+        <Button icon={FileText} onClick={() => openLicenses(ctx)}>Лицензии и уведомления</Button>
       </div></Setting>
     </Section>
     <FormActions label="Сохранить настройки приложения" dirty={dirty} save={save} reset={reset} />

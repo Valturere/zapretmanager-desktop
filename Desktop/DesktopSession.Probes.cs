@@ -147,6 +147,7 @@ internal sealed partial class DesktopSession
     private async Task RunProbesAsync(ProbeRequest request, CancellationToken token)
     {
         EnsureLiveOperation();
+        EnsureNoBlockedFlowsealRecovery();
         var isAuto = request.Auto == true;
         if (request.Mode is not ("connectivity" or "tcp"))
         {

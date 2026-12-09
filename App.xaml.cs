@@ -74,6 +74,14 @@ public partial class App : System.Windows.Application
             var updateAck = ParseUpdateAckContext(e.Args, startHidden);
             if (!legacyUi || updateAck is not null)
             {
+                // On normal hidden startup (not a transactional self-update ack check), automatically fall back to classic WPF
+                // if WebView2 Runtime is unavailable so tray management remains functional in a single process.
+                if (updateAck is null && startHidden && !ManagerUpdateService.IsWebView2RuntimeAvailable(out _))
+                {
+                    OpenClassicMainWindow(startHidden: true);
+                    return;
+                }
+
                 const string settingsPrefix = "--settings-directory=";
                 var settingsArgument = e.Args.FirstOrDefault(arg => arg.StartsWith(settingsPrefix, StringComparison.OrdinalIgnoreCase));
                 var isolatedDirectory = settingsArgument is null ? null : Path.GetFullPath(settingsArgument[settingsPrefix.Length..].Trim().Trim('"'));
@@ -83,27 +91,42 @@ public partial class App : System.Windows.Application
                 else desktop.ConfirmHiddenStartupIfNeeded();
                 return;
             }
-            var viewModel = new MainViewModel();
 
-            var window = new MainWindow(startHidden, viewModel.UseLightThemeEnabled)
-            {
-                DataContext = viewModel
-            };
-
-            if (startHidden)
-            {
-                window.ShowInTaskbar = false;
-                window.ShowActivated = false;
-                window.WindowState = WindowState.Minimized;
-            }
-
-            MainWindow = window;
-            window.Show();
+            OpenClassicMainWindow(startHidden);
         }
         catch (Exception ex)
         {
             DialogService.ShowError(ex, "Zapret Manager");
             Shutdown(1);
+        }
+    }
+
+    internal void SwitchToClassicWindow(bool startHidden)
+    {
+        OpenClassicMainWindow(startHidden);
+    }
+
+    private void OpenClassicMainWindow(bool startHidden)
+    {
+        var viewModel = new MainViewModel();
+
+        var window = new MainWindow(startHidden, viewModel.UseLightThemeEnabled)
+        {
+            DataContext = viewModel
+        };
+
+        if (startHidden)
+        {
+            window.ShowInTaskbar = false;
+            window.ShowActivated = false;
+            window.WindowState = WindowState.Minimized;
+        }
+
+        MainWindow = window;
+        window.Show();
+        if (!startHidden)
+        {
+            window.Activate();
         }
     }
 

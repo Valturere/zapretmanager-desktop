@@ -1,13 +1,34 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using ZapretManager.Models;
 
 namespace ZapretManager.Services;
+
+internal enum WindowsServiceQueryState
+{
+    Running,
+    Stopped,
+    StartPending,
+    StopPending,
+    Paused,
+    PausePending,
+    ContinuePending,
+    NotFound,
+    AccessDenied,
+    UnknownError
+}
+
+internal readonly record struct WindowsServiceQueryResult(
+    WindowsServiceQueryState State,
+    string? DisplayName = null,
+    string? ErrorMessage = null);
 
 public sealed class DiagnosticsService
 {
@@ -38,13 +59,16 @@ public sealed class DiagnosticsService
         ("Yandex", Path.Combine(LocalAppDataPath, "Yandex", "YandexBrowser", "User Data", "Local State"))
     ];
 
+    internal static int GetPlannedCheckCount(ZapretInstallation? installation)
+        => installation is not null ? 16 : 13;
+
     public async Task<DiagnosticsReport> RunAsync(
         ZapretInstallation? installation,
         IProgress<DiagnosticsProgressUpdate>? progress = null,
         CancellationToken cancellationToken = default)
     {
         var items = new List<DiagnosticsCheckItem>();
-        var totalChecks = installation is not null ? 16 : 13;
+        var totalChecks = GetPlannedCheckCount(installation);
 
         void ReportStatus(string text)
         {
@@ -172,22 +196,109 @@ public sealed class DiagnosticsService
 
     private static DiagnosticsCheckItem CheckBaseFilteringEngine()
     {
-        var bfeRunning = string.Equals(GetServiceState("BFE"), "RUNNING", StringComparison.OrdinalIgnoreCase);
-        var firewallRunning = string.Equals(GetServiceState("MpsSvc"), "RUNNING", StringComparison.OrdinalIgnoreCase);
+        var bfe = QueryService("BFE");
+        var firewall = QueryService("MpsSvc");
+        return EvaluateBaseFilteringEngine(bfe, firewall);
+    }
 
+    internal static DiagnosticsCheckItem EvaluateBaseFilteringEngine(
+        WindowsServiceQueryResult bfe,
+        WindowsServiceQueryResult firewall)
+    {
+        if (bfe.State == WindowsServiceQueryState.Running)
+        {
+            if (firewall.State == WindowsServiceQueryState.Running)
+            {
+                return new DiagnosticsCheckItem
+                {
+                    Title = "Base Filtering Engine",
+                    Severity = DiagnosticsSeverity.Success,
+                    Message = "Службы Base Filtering Engine (BFE) и брандмауэр Windows (MpsSvc) работают."
+                };
+            }
+
+            if (firewall.State is WindowsServiceQueryState.Stopped or WindowsServiceQueryState.StopPending or WindowsServiceQueryState.Paused)
+            {
+                return new DiagnosticsCheckItem
+                {
+                    Title = "Base Filtering Engine",
+                    Severity = DiagnosticsSeverity.Warning,
+                    Message = "Служба BFE работает, но служба брандмауэра Windows (MpsSvc) остановлена.",
+                    Details = "Некоторые фильтры и правила сети могут работать иначе при остановленном MpsSvc."
+                };
+            }
+
+            return new DiagnosticsCheckItem
+            {
+                Title = "Base Filtering Engine",
+                Severity = DiagnosticsSeverity.Success,
+                Message = "Служба BFE работает.",
+                Details = firewall.State == WindowsServiceQueryState.NotFound
+                    ? "Служба MpsSvc не найдена в системе."
+                    : $"Состояние службы MpsSvc: {FormatServiceState(firewall)}."
+            };
+        }
+
+        if (bfe.State is WindowsServiceQueryState.StartPending or WindowsServiceQueryState.ContinuePending)
+        {
+            return new DiagnosticsCheckItem
+            {
+                Title = "Base Filtering Engine",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Служба BFE находится в процессе запуска.",
+                Details = $"Текущее состояние: {FormatServiceState(bfe)}; MpsSvc: {FormatServiceState(firewall)}."
+            };
+        }
+
+        if (bfe.State is WindowsServiceQueryState.AccessDenied or WindowsServiceQueryState.UnknownError)
+        {
+            return new DiagnosticsCheckItem
+            {
+                Title = "Base Filtering Engine",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = bfe.State == WindowsServiceQueryState.AccessDenied
+                    ? "Недостаточно прав для проверки состояния службы BFE."
+                    : "Не удалось определить состояние службы BFE.",
+                Details = string.IsNullOrWhiteSpace(bfe.ErrorMessage)
+                    ? $"Ошибка запроса SCM (MpsSvc: {FormatServiceState(firewall)})."
+                    : $"{bfe.ErrorMessage} (MpsSvc: {FormatServiceState(firewall)})."
+            };
+        }
+
+        if (bfe.State == WindowsServiceQueryState.NotFound)
+        {
+            return new DiagnosticsCheckItem
+            {
+                Title = "Base Filtering Engine",
+                Severity = DiagnosticsSeverity.Error,
+                Message = "Служба Base Filtering Engine (BFE) не найдена в системе.",
+                Details = $"MpsSvc: {FormatServiceState(firewall)}."
+            };
+        }
+
+        // BFE is genuinely Stopped / StopPending / Paused.
         return new DiagnosticsCheckItem
         {
             Title = "Base Filtering Engine",
-            Severity = bfeRunning
-                ? DiagnosticsSeverity.Success
-                : firewallRunning
-                    ? DiagnosticsSeverity.Error
-                    : DiagnosticsSeverity.Warning,
-            Message = bfeRunning
-                ? "Служба BFE запущена."
-                : "Служба BFE не запущена."
+            Severity = DiagnosticsSeverity.Error,
+            Message = "Служба Base Filtering Engine (BFE) остановлена.",
+            Details = $"Фактическое состояние BFE: {FormatServiceState(bfe)}; MpsSvc: {FormatServiceState(firewall)}."
         };
     }
+
+    private static string FormatServiceState(WindowsServiceQueryResult result) => result.State switch
+    {
+        WindowsServiceQueryState.Running => "Running",
+        WindowsServiceQueryState.Stopped => "Stopped",
+        WindowsServiceQueryState.StartPending => "StartPending",
+        WindowsServiceQueryState.StopPending => "StopPending",
+        WindowsServiceQueryState.Paused => "Paused",
+        WindowsServiceQueryState.PausePending => "PausePending",
+        WindowsServiceQueryState.ContinuePending => "ContinuePending",
+        WindowsServiceQueryState.NotFound => "не найдена",
+        WindowsServiceQueryState.AccessDenied => "нет доступа",
+        _ => "неизвестно"
+    };
 
     private static DiagnosticsCheckItem CheckProxy()
     {
@@ -654,10 +765,9 @@ public sealed class DiagnosticsService
         {
             process.Dispose();
         }
-        var windivertState = GetServiceState("WinDivert");
+        var windivertQuery = QueryService("WinDivert");
         var stale = !winwsRunning &&
-                    (string.Equals(windivertState, "RUNNING", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(windivertState, "STOP_PENDING", StringComparison.OrdinalIgnoreCase));
+                    windivertQuery.State is WindowsServiceQueryState.Running or WindowsServiceQueryState.StopPending;
 
         var removable = !winwsRunning && IsStoppedDriverOfInstallation(installation, "WinDivert");
         return (new DiagnosticsCheckItem
@@ -672,7 +782,7 @@ public sealed class DiagnosticsService
 
     private static bool IsStoppedDriverOfInstallation(ZapretInstallation? installation, string serviceName)
     {
-        if (installation is null || GetServiceState(serviceName) != "STOPPED") return false;
+        if (installation is null || QueryService(serviceName).State != WindowsServiceQueryState.Stopped) return false;
         using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
         if (key?.GetValue("ImagePath") is not string path) return false;
         path = path.Trim().Trim('"');
@@ -855,83 +965,83 @@ public sealed class DiagnosticsService
 
     private static bool ServiceExists(string serviceName)
     {
-        return !string.IsNullOrWhiteSpace(GetServiceState(serviceName));
+        var result = QueryService(serviceName);
+        return result.State is not (WindowsServiceQueryState.NotFound or WindowsServiceQueryState.UnknownError);
     }
 
-    private static string? GetServiceState(string serviceName)
+    internal static WindowsServiceQueryResult QueryService(string serviceName)
     {
+        if (string.IsNullOrWhiteSpace(serviceName))
+        {
+            return new WindowsServiceQueryResult(WindowsServiceQueryState.NotFound);
+        }
+
         try
         {
-            using var process = new Process
+            using var controller = new ServiceController(serviceName);
+            var status = controller.Status;
+            string? displayName = null;
+            try { displayName = controller.DisplayName; } catch { }
+
+            var mapped = status switch
             {
-                StartInfo = new ProcessStartInfo("sc.exe", $"query \"{serviceName}\"")
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                }
+                ServiceControllerStatus.Running => WindowsServiceQueryState.Running,
+                ServiceControllerStatus.Stopped => WindowsServiceQueryState.Stopped,
+                ServiceControllerStatus.StartPending => WindowsServiceQueryState.StartPending,
+                ServiceControllerStatus.StopPending => WindowsServiceQueryState.StopPending,
+                ServiceControllerStatus.Paused => WindowsServiceQueryState.Paused,
+                ServiceControllerStatus.PausePending => WindowsServiceQueryState.PausePending,
+                ServiceControllerStatus.ContinuePending => WindowsServiceQueryState.ContinuePending,
+                _ => WindowsServiceQueryState.UnknownError
             };
 
-            process.Start();
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            if (process.ExitCode != 0)
-            {
-                return null;
-            }
-
-            var stateLine = output
-                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                .FirstOrDefault(line => line.Contains("STATE", StringComparison.OrdinalIgnoreCase));
-            if (string.IsNullOrWhiteSpace(stateLine))
-            {
-                return null;
-            }
-
-            var match = System.Text.RegularExpressions.Regex.Match(stateLine, "\\b(RUNNING|STOPPED|STOP_PENDING|START_PENDING)\\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            return match.Success ? match.Value.ToUpperInvariant() : null;
+            return new WindowsServiceQueryResult(mapped, displayName);
         }
-        catch
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception win32)
         {
-            return null;
+            return MapWin32ServiceError(win32);
+        }
+        catch (Win32Exception win32)
+        {
+            return MapWin32ServiceError(win32);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return new WindowsServiceQueryResult(WindowsServiceQueryState.NotFound, ErrorMessage: ex.Message);
+        }
+        catch (Exception ex)
+        {
+            return new WindowsServiceQueryResult(WindowsServiceQueryState.UnknownError, ErrorMessage: ex.Message);
         }
     }
+
+    private static WindowsServiceQueryResult MapWin32ServiceError(Win32Exception ex) => ex.NativeErrorCode switch
+    {
+        1060 => new WindowsServiceQueryResult(WindowsServiceQueryState.NotFound, ErrorMessage: ex.Message),
+        5 => new WindowsServiceQueryResult(WindowsServiceQueryState.AccessDenied, ErrorMessage: ex.Message),
+        _ => new WindowsServiceQueryResult(WindowsServiceQueryState.UnknownError, ErrorMessage: $"Win32 {ex.NativeErrorCode}: {ex.Message}")
+    };
 
     private static (string ServiceName, string DisplayName)[] GetServices()
     {
         try
         {
-            using var process = new Process
+            var controllers = ServiceController.GetServices();
+            var services = new List<(string ServiceName, string DisplayName)>(controllers.Length);
+            foreach (var controller in controllers)
             {
-                StartInfo = new ProcessStartInfo("sc.exe", "query state= all")
+                using (controller)
                 {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
+                    try
+                    {
+                        var name = controller.ServiceName;
+                        var display = string.IsNullOrWhiteSpace(controller.DisplayName) ? name : controller.DisplayName;
+                        services.Add((name, display));
+                    }
+                    catch
+                    {
+                    }
                 }
-            };
-
-            process.Start();
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            if (process.ExitCode != 0)
-            {
-                return [];
-            }
-
-            var services = new List<(string ServiceName, string DisplayName)>();
-            foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            {
-                var line = rawLine.Trim();
-                if (!line.StartsWith("SERVICE_NAME:", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var serviceName = line["SERVICE_NAME:".Length..].Trim();
-                services.Add((serviceName, GetServiceDisplayName(serviceName)));
             }
 
             return [.. services];
@@ -939,49 +1049,6 @@ public sealed class DiagnosticsService
         catch
         {
             return [];
-        }
-    }
-
-    private static string GetServiceDisplayName(string serviceName)
-    {
-        try
-        {
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo("sc.exe", $"getdisplayname \"{serviceName}\"")
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                }
-            };
-
-            process.Start();
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            if (process.ExitCode != 0)
-            {
-                return serviceName;
-            }
-
-            var displayNameLine = output
-                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                .FirstOrDefault(line => line.Contains("NAME =", StringComparison.OrdinalIgnoreCase));
-
-            if (string.IsNullOrWhiteSpace(displayNameLine))
-            {
-                return serviceName;
-            }
-
-            var separatorIndex = displayNameLine.IndexOf('=');
-            return separatorIndex >= 0
-                ? displayNameLine[(separatorIndex + 1)..].Trim()
-                : serviceName;
-        }
-        catch
-        {
-            return serviceName;
         }
     }
 
