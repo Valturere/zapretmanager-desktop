@@ -20,7 +20,16 @@ public sealed class UpdateService
     private const string SwapVersionFolderName = "swap-current";
     private const string TransactionFileName = "transaction.json";
     private const string CopyCompleteMarkerName = ".zapretmanager-copy-complete";
+    private const string BuildMarkerRelativePath = @".zapret-manager\tx-marker.json";
     private const string PreservedCapabilitiesRelativePath = @".zapret-manager\preserved-capabilities.json";
+
+    internal sealed class SimulatedCrashException(string step) : Exception($"Simulated crash at {step}")
+    {
+        public string Step { get; } = step;
+    }
+
+    internal Action<string>? FaultInjectionHook { get; init; }
+    internal bool ForceCrossVolumeCopyForTesting { get; init; }
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -158,7 +167,23 @@ public sealed class UpdateService
     internal FlowsealRecoveryResult RecoverIncompleteTransaction(
         string rootPath,
         Func<ZapretInstallation, ZapretStateSnapshot, string?, CancellationToken, Task>? restoreRuntimeOverride = null)
-        => RecoverIncompleteTransactionAsync(rootPath, restoreRuntimeOverride, CancellationToken.None).GetAwaiter().GetResult();
+    {
+        if (string.IsNullOrWhiteSpace(rootPath))
+        {
+            return new FlowsealRecoveryResult(false, false, false, null);
+        }
+
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+        if (!File.Exists(GetTransactionFilePath(fullRoot)))
+        {
+            return new FlowsealRecoveryResult(false, false, false, null);
+        }
+
+        // Run on thread pool without capturing a WPF DispatcherSynchronizationContext so awaiting service/process calls never deadlocks the UI thread.
+        return Task.Run(() => RecoverIncompleteTransactionAsync(rootPath, restoreRuntimeOverride, CancellationToken.None))
+            .GetAwaiter()
+            .GetResult();
+    }
 
     internal async Task<FlowsealRecoveryResult> RecoverIncompleteTransactionAsync(
         string rootPath,
@@ -298,6 +323,15 @@ public sealed class UpdateService
             }
         }
 
+        void ClearTransactionMarkers(params string?[] directories)
+        {
+            foreach (var dir in directories)
+            {
+                ClearBuildMarker(dir);
+                ClearCopyCompleteMarker(dir);
+            }
+        }
+
         void RestoreRetainedPreviousIfNeeded()
         {
             if (!string.IsNullOrWhiteSpace(journal.RetainedPreviousPath) &&
@@ -306,302 +340,454 @@ public sealed class UpdateService
                 !Directory.Exists(journal.PreviousBackupPath))
             {
                 MoveOrCopyVerifiedDirectory(journal.RetainedPreviousPath, journal.PreviousBackupPath);
+                ClearCopyCompleteMarker(journal.PreviousBackupPath);
             }
         }
 
-        var originalCopyPath = string.Equals(journal.Operation, "rollback", StringComparison.OrdinalIgnoreCase)
+        CandidateDirectoryInfo InspectCandidate(string? path, string? counterpartSourceThatMayStillExist = null)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            {
+                return CandidateDirectoryInfo.Missing(path);
+            }
+
+            if (StorageCleanupService.IsReparsePoint(path))
+            {
+                return CandidateDirectoryInfo.Invalid(path, "reparse-point");
+            }
+
+            var hasCopyComplete = File.Exists(Path.Combine(path, CopyCompleteMarkerName));
+            if (!string.IsNullOrWhiteSpace(counterpartSourceThatMayStillExist) &&
+                Directory.Exists(counterpartSourceThatMayStillExist) &&
+                !hasCopyComplete)
+            {
+                return CandidateDirectoryInfo.IncompleteCopy(path);
+            }
+
+            var report = discovery.ValidateInstallation(path);
+            var marker = TryReadBuildMarker(path);
+            if (marker is not null && !string.Equals(marker.TransactionId, journal.TransactionId, StringComparison.OrdinalIgnoreCase))
+            {
+                // Ignore stale marker from a different transaction; treat as unmarked.
+                marker = null;
+            }
+
+            if (!report.IsCompatible || report.Installation is null)
+            {
+                return new CandidateDirectoryInfo(path, Exists: true, IsValid: false, IsIncompleteCopy: false, Installation: null, Marker: marker, HasCopyComplete: hasCopyComplete, Reason: report.PrimaryMessage);
+            }
+
+            return new CandidateDirectoryInfo(path, Exists: true, IsValid: true, IsIncompleteCopy: false, Installation: report.Installation, Marker: marker, HasCopyComplete: hasCopyComplete, Reason: null);
+        }
+
+        bool MatchesRole(CandidateDirectoryInfo info, string role, bool allowLegacyVersionFallback, string? expectedVersion)
+        {
+            if (!info.IsValid || info.Installation is null) return false;
+            if (info.Marker is not null)
+            {
+                return string.Equals(info.Marker.Role, role, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (!allowLegacyVersionFallback) return false;
+            if (string.IsNullOrWhiteSpace(expectedVersion)) return true;
+            return string.Equals(info.Installation.Version, expectedVersion, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var isRollbackOp = string.Equals(journal.Operation, "rollback", StringComparison.OrdinalIgnoreCase);
+        var defaultOriginalBackupPath = isRollbackOp
             ? journal.SwapPath
             : (!string.IsNullOrWhiteSpace(journal.PreviousBackupPath) ? journal.PreviousBackupPath : journal.SwapPath);
 
-        try
+        CandidateDirectoryInfo? FindVerifiedSourceBackup(bool allowLegacyFallback)
         {
-            switch (journal.Phase)
+            var candidates = new List<string?>();
+            if (!string.IsNullOrWhiteSpace(journal.OriginalBackupLocation)) candidates.Add(journal.OriginalBackupLocation);
+            if (!string.IsNullOrWhiteSpace(defaultOriginalBackupPath)) candidates.Add(defaultOriginalBackupPath);
+            if (!string.IsNullOrWhiteSpace(journal.SwapPath)) candidates.Add(journal.SwapPath);
+            if (!string.IsNullOrWhiteSpace(journal.PreviousBackupPath)) candidates.Add(journal.PreviousBackupPath);
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var candidatePath in candidates)
             {
-                case FlowsealTransactionPhase.Prepared:
-                {
-                    var current = discovery.TryLoad(fullRoot);
-                    if (current is null)
-                    {
-                        return BlockedResult(txPath, journal, "Активная папка Zapret повреждена до начала замены.");
-                    }
+                if (string.IsNullOrWhiteSpace(candidatePath) || !seen.Add(candidatePath)) continue;
+                if (string.Equals(candidatePath, fullRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                var info = InspectCandidate(
+                    candidatePath,
+                    counterpartSourceThatMayStillExist: journal.PendingStep == FlowsealTransactionStep.MovingActiveToBackup ? fullRoot : null);
+                if (!info.IsValid || info.Installation is null) continue;
 
-                    SafeCleanOwnedStaging();
-                    TryDeleteFile(txPath);
-                    return new FlowsealRecoveryResult(true, true, false,
-                        $"Очищены временные файлы незавершённой подготовки Zapret ({current.Version}).",
-                        RecoveredVersion: current.Version,
-                        RestoredPhase: journal.Phase);
+                // Explicit marker match is always authoritative (even for same-version reinstalls!).
+                if (info.Marker is not null)
+                {
+                    if (string.Equals(info.Marker.Role, "source", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return info;
+                    }
+                    continue;
                 }
 
-                case FlowsealTransactionPhase.StoppingRuntime:
-                case FlowsealTransactionPhase.RuntimeStopped:
+                // Legacy unmarked RC.1/RC.2 journals: only accept default backup slot or explicit OriginalBackupLocation.
+                var isDesignatedSlot =
+                    string.Equals(candidatePath, defaultOriginalBackupPath, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(candidatePath, journal.OriginalBackupLocation, StringComparison.OrdinalIgnoreCase);
+                if (allowLegacyFallback && isDesignatedSlot &&
+                    (string.IsNullOrWhiteSpace(journal.SourceVersion) ||
+                     string.Equals(info.Installation.Version, journal.SourceVersion, StringComparison.OrdinalIgnoreCase)))
                 {
-                    var original = discovery.TryLoad(fullRoot);
-                    if (original is null)
-                    {
-                        return BlockedResult(txPath, journal, "Активная папка Zapret недоступна после остановки компонентов.");
-                    }
+                    return info;
+                }
+            }
 
-                    var (ok, err) = await RestoreRuntimeIfSafeAsync(original, replacementProfile: null);
-                    if (!ok)
-                    {
-                        return BlockedResult(txPath, journal, $"Не удалось восстановить исходное рабочее состояние Zapret: {err}");
-                    }
+            return null;
+        }
 
-                    SafeCleanOwnedStaging();
-                    TryDeleteFile(txPath);
-                    return new FlowsealRecoveryResult(true, true, false,
-                        $"Восстановлено исходное состояние Zapret {original.Version} после прерванной операции.",
-                        RecoveredVersion: original.Version,
-                        RestoredPhase: journal.Phase);
+        async Task<FlowsealRecoveryResult> RollBackToSourceBackupAsync(CandidateDirectoryInfo sourceBackup, string failurePrefix)
+        {
+            var sourcePath = sourceBackup.Path!;
+            var movedFromPreviousSlot = !string.IsNullOrWhiteSpace(journal.PreviousBackupPath) &&
+                string.Equals(sourcePath, journal.PreviousBackupPath, StringComparison.OrdinalIgnoreCase);
+
+            if (Directory.Exists(fullRoot))
+            {
+                // Stop any target runtime before removing failed/partial active folder.
+                var prior = journal.PriorState;
+                if (prior?.Service is { IsRegistered: true, BelongsToInstallation: true })
+                {
+                    try { await new WindowsServiceManager().StopAsync(); } catch { }
                 }
 
-                case FlowsealTransactionPhase.PreviousRotated:
+                var partialInstall = discovery.TryLoad(fullRoot);
+                if (partialInstall is not null)
                 {
-                    var original = discovery.TryLoad(fullRoot);
-                    if (original is null)
-                    {
-                        return BlockedResult(txPath, journal, "Активная папка Zapret повреждена на фазе сохранения резервной копии.");
-                    }
-
-                    RestoreRetainedPreviousIfNeeded();
-                    var (ok, err) = await RestoreRuntimeIfSafeAsync(original, replacementProfile: null);
-                    if (!ok)
-                    {
-                        return BlockedResult(txPath, journal, $"Не удалось восстановить исходное рабочее состояние Zapret: {err}");
-                    }
-
-                    SafeCleanOwnedStaging();
-                    TryDeleteFile(txPath);
-                    return new FlowsealRecoveryResult(true, true, false,
-                        $"Восстановлена прежняя резервная копия и рабочее состояние Zapret {original.Version}.",
-                        RecoveredVersion: original.Version,
-                        RestoredPhase: journal.Phase);
+                    try { await new ZapretProcessService().StopAsync(partialInstall); } catch { }
                 }
 
-                case FlowsealTransactionPhase.ActiveMovedToBackup:
+                var pendingDelete = await DeleteDirectoryAsync(fullRoot, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(pendingDelete))
                 {
-                    if (!Directory.Exists(fullRoot))
+                    return BlockedResult(txPath, journal, $"{failurePrefix} Не удалось освободить активную папку для отката; резервная копия сохранена.");
+                }
+            }
+
+            MoveOrCopyVerifiedDirectory(sourcePath, fullRoot);
+            ClearCopyCompleteMarker(fullRoot);
+            if (journal.HadPriorPreviousBackup || movedFromPreviousSlot)
+            {
+                RestoreRetainedPreviousIfNeeded();
+            }
+
+            var restored = discovery.TryLoad(fullRoot);
+            if (restored is null)
+            {
+                return BlockedResult(txPath, journal, "Восстановленная исходная папка Zapret не прошла проверку целостности.");
+            }
+
+            var (rbOk, rbErr) = await RestoreRuntimeIfSafeAsync(restored, replacementProfile: null);
+            if (!rbOk)
+            {
+                return BlockedResult(txPath, journal, $"Исходная сборка {restored.Version} восстановлена на диск, но не удалось восстановить рабочее состояние: {rbErr}");
+            }
+
+            SafeCleanOwnedStaging();
+            ClearTransactionMarkers(fullRoot, journal.PreviousBackupPath);
+            TryDeleteFile(txPath);
+            return new FlowsealRecoveryResult(true, true, false,
+                $"{failurePrefix} Восстановлена исходная сборка Zapret {restored.Version} и её рабочее состояние.",
+                RecoveredVersion: restored.Version,
+                RestoredPhase: journal.Phase);
+        }
+
+        async Task<FlowsealRecoveryResult> CompleteForwardWithTargetAsync(CandidateDirectoryInfo targetInfo)
+        {
+            var candidate = targetInfo.Installation!;
+            var (forwardOk, forwardErr) = await RestoreRuntimeIfSafeAsync(candidate, journal.EffectiveReplacementProfile);
+            if (forwardOk)
+            {
+                // Finalize rollback swap -> previous rotation if still pending.
+                if (isRollbackOp &&
+                    !string.IsNullOrWhiteSpace(journal.SwapPath) &&
+                    Directory.Exists(journal.SwapPath) &&
+                    !string.IsNullOrWhiteSpace(journal.PreviousBackupPath))
+                {
+                    var swapInfo = InspectCandidate(journal.SwapPath);
+                    if (swapInfo.IsValid)
                     {
-                        if (string.IsNullOrWhiteSpace(originalCopyPath) || !Directory.Exists(originalCopyPath))
+                        if (Directory.Exists(journal.PreviousBackupPath))
                         {
-                            return BlockedResult(txPath, journal, "Отсутствуют и активная папка, и резервная копия исходной сборки.");
-                        }
-
-                        MoveOrCopyVerifiedDirectory(originalCopyPath, fullRoot);
-                        if (journal.HadPriorPreviousBackup)
-                        {
-                            RestoreRetainedPreviousIfNeeded();
-                        }
-                    }
-
-                    var original = discovery.TryLoad(fullRoot);
-                    if (original is null)
-                    {
-                        return BlockedResult(txPath, journal, "Восстановленная исходная папка Zapret не прошла проверку целостности.");
-                    }
-
-                    var (ok, err) = await RestoreRuntimeIfSafeAsync(original, replacementProfile: null);
-                    if (!ok)
-                    {
-                        return BlockedResult(txPath, journal, $"Исходные файлы Zapret восстановлены, но не удалось восстановить рабочее состояние: {err}");
-                    }
-
-                    SafeCleanOwnedStaging();
-                    TryDeleteFile(txPath);
-                    return new FlowsealRecoveryResult(true, true, false,
-                        $"Восстановлена исходная сборка Zapret {original.Version} и её рабочее состояние после аварийного прерывания.",
-                        RecoveredVersion: original.Version,
-                        RestoredPhase: journal.Phase);
-                }
-
-                case FlowsealTransactionPhase.NewInstalled:
-                case FlowsealTransactionPhase.RestoringRuntime:
-                {
-                    var candidate = discovery.TryLoad(fullRoot);
-                    var candidateMatchesTarget = candidate is not null &&
-                        (string.IsNullOrWhiteSpace(journal.TargetVersion) ||
-                         string.Equals(candidate.Version, journal.TargetVersion, StringComparison.OrdinalIgnoreCase));
-
-                    if (candidateMatchesTarget && candidate is not null)
-                    {
-                        if (string.Equals(journal.Operation, "rollback", StringComparison.OrdinalIgnoreCase) &&
-                            !string.IsNullOrWhiteSpace(journal.SwapPath) &&
-                            Directory.Exists(journal.SwapPath) &&
-                            !string.IsNullOrWhiteSpace(journal.PreviousBackupPath))
-                        {
-                            if (Directory.Exists(journal.PreviousBackupPath))
+                            var tempRetained = !string.IsNullOrWhiteSpace(journal.RetainedPreviousPath)
+                                ? journal.RetainedPreviousPath
+                                : Path.Combine(storageDir, "previous.retained-" + Guid.NewGuid().ToString("N"));
+                            if (!Directory.Exists(tempRetained))
+                            {
+                                MoveOrCopyVerifiedDirectory(journal.PreviousBackupPath, tempRetained);
+                            }
+                            else
                             {
                                 await DeleteDirectoryAsync(journal.PreviousBackupPath, cancellationToken);
                             }
 
                             MoveOrCopyVerifiedDirectory(journal.SwapPath, journal.PreviousBackupPath);
                             DisableInternalCheckUpdates(journal.PreviousBackupPath);
+                            SafeDeleteDirectory(tempRetained);
                         }
-
-                        var (forwardOk, forwardErr) = await RestoreRuntimeIfSafeAsync(candidate, journal.EffectiveReplacementProfile);
-                        if (forwardOk)
+                        else
                         {
-                            if (!string.IsNullOrWhiteSpace(journal.RetainedPreviousPath))
-                            {
-                                SafeDeleteDirectory(journal.RetainedPreviousPath);
-                            }
-
-                            SafeCleanOwnedStaging();
-                            TryDeleteFile(txPath);
-                            return new FlowsealRecoveryResult(true, true, false,
-                                $"Незавершённая операция Zapret ({candidate.Version}) безопасно завершена, рабочее состояние восстановлено.",
-                                RecoveredVersion: candidate.Version,
-                                RestoredPhase: journal.Phase);
-                        }
-
-                        // Forward runtime restoration failed: roll back to original copy if intact!
-                        if (!string.IsNullOrWhiteSpace(originalCopyPath) &&
-                            Directory.Exists(originalCopyPath) &&
-                            discovery.TryLoad(originalCopyPath) is not null)
-                        {
-                            if (Directory.Exists(fullRoot))
-                            {
-                                var pending = await DeleteDirectoryAsync(fullRoot, cancellationToken);
-                                if (!string.IsNullOrWhiteSpace(pending))
-                                {
-                                    return BlockedResult(txPath, journal, $"Не удалось завершить запуск новой сборки ({forwardErr}) и освободить активную папку для отката.");
-                                }
-                            }
-
-                            MoveOrCopyVerifiedDirectory(originalCopyPath, fullRoot);
-                            if (journal.HadPriorPreviousBackup)
-                            {
-                                RestoreRetainedPreviousIfNeeded();
-                            }
-
-                            var rolledBack = discovery.TryLoad(fullRoot);
-                            if (rolledBack is not null)
-                            {
-                                var (rbOk, rbErr) = await RestoreRuntimeIfSafeAsync(rolledBack, replacementProfile: null);
-                                if (rbOk)
-                                {
-                                    SafeCleanOwnedStaging();
-                                    TryDeleteFile(txPath);
-                                    return new FlowsealRecoveryResult(true, true, false,
-                                        $"Новая сборка не смогла восстановить работу ({forwardErr}). Выполнен откат на Zapret {rolledBack.Version}.",
-                                        RecoveredVersion: rolledBack.Version,
-                                        RestoredPhase: journal.Phase);
-                                }
-
-                                return BlockedResult(txPath, journal, $"Файлы откатились на {rolledBack.Version}, но рабочее состояние не восстановилось: {rbErr}");
-                            }
-                        }
-
-                        return BlockedResult(txPath, journal, $"Не удалось восстановить рабочее состояние новой сборки Zapret: {forwardErr}");
-                    }
-
-                    // Candidate missing or corrupt: roll back from original copy if valid.
-                    if (!string.IsNullOrWhiteSpace(originalCopyPath) &&
-                        Directory.Exists(originalCopyPath) &&
-                        discovery.TryLoad(originalCopyPath) is not null)
-                    {
-                        if (Directory.Exists(fullRoot))
-                        {
-                            var pending = await DeleteDirectoryAsync(fullRoot, cancellationToken);
-                            if (!string.IsNullOrWhiteSpace(pending))
-                            {
-                                return BlockedResult(txPath, journal, "Новая папка Zapret повреждена и занята; откат не выполнен, резервная копия сохранена.");
-                            }
-                        }
-
-                        MoveOrCopyVerifiedDirectory(originalCopyPath, fullRoot);
-                        if (journal.HadPriorPreviousBackup)
-                        {
-                            RestoreRetainedPreviousIfNeeded();
-                        }
-
-                        var restored = discovery.TryLoad(fullRoot);
-                        if (restored is not null)
-                        {
-                            var (rbOk, rbErr) = await RestoreRuntimeIfSafeAsync(restored, replacementProfile: null);
-                            if (rbOk)
-                            {
-                                SafeCleanOwnedStaging();
-                                TryDeleteFile(txPath);
-                                return new FlowsealRecoveryResult(true, true, false,
-                                    $"Повреждённая незавершённая сборка отменена, восстановлен Zapret {restored.Version}.",
-                                    RecoveredVersion: restored.Version,
-                                    RestoredPhase: journal.Phase);
-                            }
-
-                            return BlockedResult(txPath, journal, $"Исходная сборка {restored.Version} восстановлена на диск, но не удалось восстановить рабочее состояние: {rbErr}");
+                            MoveOrCopyVerifiedDirectory(journal.SwapPath, journal.PreviousBackupPath);
+                            DisableInternalCheckUpdates(journal.PreviousBackupPath);
                         }
                     }
-
-                    return BlockedResult(txPath, journal, "Не найдена исправная копия Zapret для автоматического восстановления.");
                 }
 
-                case FlowsealTransactionPhase.RuntimeRestored:
+                if (!string.IsNullOrWhiteSpace(journal.RetainedPreviousPath))
                 {
-                    var active = discovery.TryLoad(fullRoot);
-                    if (active is null)
-                    {
-                        return BlockedResult(txPath, journal, "Активная сборка Zapret повреждена на этапе финальной очистки.");
-                    }
+                    SafeDeleteDirectory(journal.RetainedPreviousPath);
+                }
 
-                    if (!string.IsNullOrWhiteSpace(journal.RetainedPreviousPath))
-                    {
-                        SafeDeleteDirectory(journal.RetainedPreviousPath);
-                    }
+                SafeCleanOwnedStaging();
+                ClearTransactionMarkers(fullRoot, journal.PreviousBackupPath);
+                TryDeleteFile(txPath);
+                return new FlowsealRecoveryResult(true, true, false,
+                    $"Незавершённая операция Zapret ({candidate.Version}) безопасно завершена, рабочее состояние восстановлено.",
+                    RecoveredVersion: candidate.Version,
+                    RestoredPhase: journal.Phase);
+            }
 
+            // Forward runtime restoration failed: locate verified original source copy (swapPath or previousBackupPath!) and roll back.
+            var sourceBackup = FindVerifiedSourceBackup(allowLegacyFallback: true);
+            if (sourceBackup is not null)
+            {
+                return await RollBackToSourceBackupAsync(sourceBackup, $"Новая сборка не смогла восстановить работу ({forwardErr}).");
+            }
+
+            return BlockedResult(txPath, journal, $"Не удалось восстановить рабочее состояние новой сборки Zapret ({forwardErr}), и не найдена подтверждённая копия исходной сборки.");
+        }
+
+        try
+        {
+            var knownPhase = journal.Phase is
+                FlowsealTransactionPhase.Prepared or
+                FlowsealTransactionPhase.StoppingRuntime or
+                FlowsealTransactionPhase.RuntimeStopped or
+                FlowsealTransactionPhase.PreviousRotated or
+                FlowsealTransactionPhase.ActiveMovedToBackup or
+                FlowsealTransactionPhase.NewInstalled or
+                FlowsealTransactionPhase.RestoringRuntime or
+                FlowsealTransactionPhase.RuntimeRestored;
+
+            if (!knownPhase)
+            {
+                // Legacy RC.1 journal compatibility (no explicit phase recorded).
+                var legacySource = FindVerifiedSourceBackup(allowLegacyFallback: true);
+                var rootExists = Directory.Exists(fullRoot);
+                if (!rootExists && legacySource is not null)
+                {
+                    return await RollBackToSourceBackupAsync(legacySource, "Восстановление после устаревшего журнала транзакции:");
+                }
+                if (rootExists && discovery.TryLoad(fullRoot) is { } validRoot && legacySource is null)
+                {
                     SafeCleanOwnedStaging();
+                    ClearTransactionMarkers(fullRoot, journal.PreviousBackupPath);
                     TryDeleteFile(txPath);
                     return new FlowsealRecoveryResult(true, true, false,
-                        $"Завершена отложенная очистка после операции Zapret {active.Version}.",
-                        RecoveredVersion: active.Version,
-                        RestoredPhase: journal.Phase);
+                        $"Очищен устаревший маркер транзакции Zapret {validRoot.Version}.",
+                        RecoveredVersion: validRoot.Version,
+                        RestoredPhase: "LegacyFallback");
                 }
 
-                default:
-                {
-                    // Legacy RC.1 journal compatibility (no explicit phase recorded).
-                    var swapExists = !string.IsNullOrWhiteSpace(originalCopyPath) && Directory.Exists(originalCopyPath);
-                    var rootExists = Directory.Exists(fullRoot);
-                    if (!rootExists && swapExists)
-                    {
-                        MoveOrCopyVerifiedDirectory(originalCopyPath!, fullRoot);
-                        RestoreRetainedPreviousIfNeeded();
-                        var restored = discovery.TryLoad(fullRoot);
-                        if (restored is not null)
-                        {
-                            var (ok, err) = await RestoreRuntimeIfSafeAsync(restored, replacementProfile: null);
-                            if (!ok)
-                            {
-                                return BlockedResult(txPath, journal, $"Файлы восстановлены, но рабочее состояние не удалось вернуть: {err}");
-                            }
+                return BlockedResult(txPath, journal, $"Неизвестная фаза транзакции Zapret («{journal.Phase}»). Резервные копии сохранены.");
+            }
 
-                            SafeCleanOwnedStaging();
-                            TryDeleteFile(txPath);
-                            return new FlowsealRecoveryResult(true, true, false,
-                                $"Восстановлена сборка Zapret {restored.Version} из резервной копии.",
-                                RecoveredVersion: restored.Version,
-                                RestoredPhase: "LegacyFallback");
+            // Inspect actual on-disk state in conjunction with recorded Phase and PendingStep!
+            var activeInfo = InspectCandidate(
+                fullRoot,
+                counterpartSourceThatMayStillExist: journal.PendingStep == FlowsealTransactionStep.InstallingStaging ? journal.StagingPath : null);
+            var stagingExists = !string.IsNullOrWhiteSpace(journal.StagingPath) && Directory.Exists(journal.StagingPath);
+            var sourceBackup = FindVerifiedSourceBackup(allowLegacyFallback: true);
+
+            // 1. Final cleanup phase (RuntimeRestored): complete cleanup idempotently without restarting runtime unnecessarily.
+            if (journal.Phase == FlowsealTransactionPhase.RuntimeRestored)
+            {
+                if (!activeInfo.IsValid || activeInfo.Installation is null)
+                {
+                    if (sourceBackup is not null)
+                    {
+                        return await RollBackToSourceBackupAsync(sourceBackup, "Активная сборка повреждена на этапе финальной очистки.");
+                    }
+
+                    return BlockedResult(txPath, journal, "Активная сборка Zapret повреждена на этапе финальной очистки.");
+                }
+
+                // Finish rollback swap -> previous rotation if interrupted mid-cleanup.
+                if (isRollbackOp &&
+                    !string.IsNullOrWhiteSpace(journal.SwapPath) &&
+                    Directory.Exists(journal.SwapPath) &&
+                    !string.IsNullOrWhiteSpace(journal.PreviousBackupPath))
+                {
+                    var swapInfo = InspectCandidate(journal.SwapPath);
+                    if (swapInfo.IsValid)
+                    {
+                        if (Directory.Exists(journal.PreviousBackupPath))
+                        {
+                            var retainedPath = !string.IsNullOrWhiteSpace(journal.RetainedPreviousPath)
+                                ? journal.RetainedPreviousPath
+                                : Path.Combine(storageDir, "previous.retained-" + Guid.NewGuid().ToString("N"));
+                            if (!Directory.Exists(retainedPath))
+                            {
+                                MoveOrCopyVerifiedDirectory(journal.PreviousBackupPath, retainedPath);
+                            }
+                            else
+                            {
+                                await DeleteDirectoryAsync(journal.PreviousBackupPath, cancellationToken);
+                            }
+                            MoveOrCopyVerifiedDirectory(journal.SwapPath, journal.PreviousBackupPath);
+                            DisableInternalCheckUpdates(journal.PreviousBackupPath);
+                            SafeDeleteDirectory(retainedPath);
+                        }
+                        else
+                        {
+                            MoveOrCopyVerifiedDirectory(journal.SwapPath, journal.PreviousBackupPath);
+                            DisableInternalCheckUpdates(journal.PreviousBackupPath);
                         }
                     }
-                    else if (rootExists && discovery.TryLoad(fullRoot) is { } validRoot && !swapExists)
-                    {
-                        SafeCleanOwnedStaging();
-                        TryDeleteFile(txPath);
-                        return new FlowsealRecoveryResult(true, true, false,
-                            $"Очищен устаревший маркер транзакции Zapret {validRoot.Version}.",
-                            RecoveredVersion: validRoot.Version,
-                            RestoredPhase: "LegacyFallback");
-                    }
-
-                    return BlockedResult(txPath, journal, $"Неизвестная фаза транзакции Zapret («{journal.Phase}»). Резервные копии сохранены.");
                 }
+
+                if (!string.IsNullOrWhiteSpace(journal.RetainedPreviousPath))
+                {
+                    SafeDeleteDirectory(journal.RetainedPreviousPath);
+                }
+
+                SafeCleanOwnedStaging();
+                ClearTransactionMarkers(fullRoot, journal.PreviousBackupPath);
+                TryDeleteFile(txPath);
+                return new FlowsealRecoveryResult(true, true, false,
+                    $"Завершена отложенная очистка после операции Zapret {activeInfo.Installation.Version}.",
+                    RecoveredVersion: activeInfo.Installation.Version,
+                    RestoredPhase: journal.Phase);
             }
+
+            // 2. Active folder already holds a complete, verified TARGET build
+            // (covers NewInstalled, RestoringRuntime, AND intermediate crash right after staging -> fullRoot move before NewInstalled was written!).
+            var activeIsVerifiedTarget =
+                (activeInfo.Marker is not null && string.Equals(activeInfo.Marker.Role, "target", StringComparison.OrdinalIgnoreCase)) ||
+                (activeInfo.Marker is null &&
+                 activeInfo.IsValid &&
+                 (journal.Phase is FlowsealTransactionPhase.NewInstalled or FlowsealTransactionPhase.RestoringRuntime ||
+                  (journal.PendingStep == FlowsealTransactionStep.InstallingStaging && !stagingExists)) &&
+                 MatchesRole(activeInfo, "target", allowLegacyVersionFallback: true, journal.TargetVersion));
+
+            if (activeIsVerifiedTarget && activeInfo.IsValid)
+            {
+                return await CompleteForwardWithTargetAsync(activeInfo);
+            }
+
+            // 3. Active folder still holds a complete, verified SOURCE build
+            // (covers Prepared, StoppingRuntime, RuntimeStopped, PreviousRotated, AND cross-volume copy before source deletion!).
+            var activeIsVerifiedSource =
+                (activeInfo.Marker is not null && string.Equals(activeInfo.Marker.Role, "source", StringComparison.OrdinalIgnoreCase)) ||
+                (activeInfo.Marker is null &&
+                 activeInfo.IsValid &&
+                 journal.Phase is FlowsealTransactionPhase.Prepared or FlowsealTransactionPhase.StoppingRuntime or FlowsealTransactionPhase.RuntimeStopped or FlowsealTransactionPhase.PreviousRotated &&
+                 MatchesRole(activeInfo, "source", allowLegacyVersionFallback: true, journal.SourceVersion));
+
+            if (activeIsVerifiedSource && activeInfo.IsValid && activeInfo.Installation is not null)
+            {
+                // If cross-volume MovingActiveToBackup left a partial or duplicate destination copy while active source is intact, clean only that transaction's copy.
+                if (journal.PendingStep == FlowsealTransactionStep.MovingActiveToBackup &&
+                    !string.IsNullOrWhiteSpace(defaultOriginalBackupPath) &&
+                    Directory.Exists(defaultOriginalBackupPath))
+                {
+                    var dupInfo = InspectCandidate(defaultOriginalBackupPath, counterpartSourceThatMayStillExist: fullRoot);
+                    var isTransactionCopy = dupInfo.IsIncompleteCopy ||
+                        (dupInfo.Marker is not null && string.Equals(dupInfo.Marker.Role, "source", StringComparison.OrdinalIgnoreCase));
+                    if (isTransactionCopy)
+                    {
+                        SafeDeleteDirectory(defaultOriginalBackupPath);
+                    }
+                }
+
+                // Reconcile RotatingPrevious (including cross-volume copy where both previousBackupPath and retainedPreviousPath might exist).
+                if (!string.IsNullOrWhiteSpace(journal.RetainedPreviousPath) && Directory.Exists(journal.RetainedPreviousPath))
+                {
+                    if (!string.IsNullOrWhiteSpace(journal.PreviousBackupPath) && Directory.Exists(journal.PreviousBackupPath))
+                    {
+                        var retainedInfo = InspectCandidate(journal.RetainedPreviousPath, counterpartSourceThatMayStillExist: journal.PreviousBackupPath);
+                        var existingPrevInfo = InspectCandidate(journal.PreviousBackupPath);
+                        if (existingPrevInfo.IsValid)
+                        {
+                            SafeDeleteDirectory(journal.RetainedPreviousPath);
+                        }
+                        else if (retainedInfo.IsValid)
+                        {
+                            SafeDeleteDirectory(journal.PreviousBackupPath);
+                            RestoreRetainedPreviousIfNeeded();
+                        }
+                    }
+                    else
+                    {
+                        RestoreRetainedPreviousIfNeeded();
+                    }
+                }
+
+                if (journal.Phase != FlowsealTransactionPhase.Prepared)
+                {
+                    var (ok, err) = await RestoreRuntimeIfSafeAsync(activeInfo.Installation, replacementProfile: null);
+                    if (!ok)
+                    {
+                        return BlockedResult(txPath, journal, $"Не удалось восстановить исходное рабочее состояние Zapret: {err}");
+                    }
+                }
+
+                SafeCleanOwnedStaging();
+                ClearTransactionMarkers(fullRoot, journal.PreviousBackupPath);
+                TryDeleteFile(txPath);
+                return new FlowsealRecoveryResult(true, true, false,
+                    journal.Phase == FlowsealTransactionPhase.Prepared
+                        ? $"Очищены временные файлы незавершённой подготовки Zapret ({activeInfo.Installation.Version})."
+                        : $"Восстановлено исходное состояние Zapret {activeInfo.Installation.Version} после прерванной операции.",
+                    RecoveredVersion: activeInfo.Installation.Version,
+                    RestoredPhase: journal.Phase);
+            }
+
+            // 4. Active folder is missing, partial, or corrupt — recover from verified SOURCE backup!
+            // Covers: crash right after MovingActiveToBackup before ActiveMovedToBackup written, crash during ActiveMovedToBackup,
+            // crash during InstallingStaging (partial cross-volume copy or missing root), or corrupt NewInstalled/RestoringRuntime candidate.
+            if (sourceBackup is not null)
+            {
+                // Safety guard: if active folder still exists and is NOT empty/incomplete staging and NOT belonging to this transaction,
+                // do NOT delete an unrecognized valid folder blindly!
+                if (activeInfo.Exists && activeInfo.IsValid && activeInfo.Marker is null &&
+                    journal.Phase is FlowsealTransactionPhase.Prepared or FlowsealTransactionPhase.StoppingRuntime or FlowsealTransactionPhase.RuntimeStopped or FlowsealTransactionPhase.PreviousRotated)
+                {
+                    return BlockedResult(txPath, journal, "Обнаружено противоречие между активной папкой Zapret и резервной копией. Автоматическая замена заблокирована для сохранности данных.");
+                }
+
+                return await RollBackToSourceBackupAsync(sourceBackup, "Прерванная замена сборки отменена.");
+            }
+
+            return BlockedResult(txPath, journal, "Не найдена подтверждённая исправная копия Zapret для автоматического восстановления. Существующие файлы сохранены.");
         }
         catch (Exception ex)
         {
             return BlockedResult(txPath, journal, $"Сбой аварийного восстановления Zapret: {ex.Message}");
         }
+    }
+
+    private sealed record CandidateDirectoryInfo(
+        string? Path,
+        bool Exists,
+        bool IsValid,
+        bool IsIncompleteCopy,
+        ZapretInstallation? Installation,
+        FlowsealBuildMarker? Marker,
+        bool HasCopyComplete,
+        string? Reason)
+    {
+        public static CandidateDirectoryInfo Missing(string? path) =>
+            new(path, false, false, false, null, null, false, "not-found");
+        public static CandidateDirectoryInfo Invalid(string? path, string reason) =>
+            new(path, true, false, false, null, null, false, reason);
+        public static CandidateDirectoryInfo IncompleteCopy(string? path) =>
+            new(path, true, false, true, null, null, false, "incomplete-cross-volume-copy");
     }
 
     private static FlowsealRecoveryResult BlockedResult(string txPath, FlowsealTransactionJournal journal, string message)
@@ -790,6 +976,7 @@ public sealed class UpdateService
         var warnings = new List<string>();
 
         var txPath = Path.Combine(storagePath, TransactionFileName);
+        var retainedRollbackPreviousPath = Path.Combine(storagePath, "previous.retained-" + Guid.NewGuid().ToString("N"));
         string? stagingCopy = null;
         var currentMoved = false;
         var previousMoved = false;
@@ -828,8 +1015,12 @@ public sealed class UpdateService
                 stagingPath: stagingCopy,
                 swapPath: swapPath,
                 previousBackupPath: targetPreviousBackupPath,
-                retainedPreviousPath: null,
+                retainedPreviousPath: retainedRollbackPreviousPath,
                 hadPriorPreviousBackup: true);
+
+            WriteBuildMarker(fullRootPath, journal.TransactionId, "source", currentInstallation.Version);
+            WriteBuildMarker(stagingCopy, journal.TransactionId, "target", previousInstallation.Version);
+            WriteBuildMarker(previousPath, journal.TransactionId, "prior-previous", previousInstallation.Version);
             PersistTransactionJournal(txPath, journal);
 
             // Stop only necessary processes after staging & compatibility checks succeeded.
@@ -848,40 +1039,56 @@ public sealed class UpdateService
             await WaitForDriverReleaseAsync(fullRootPath, TimeSpan.FromSeconds(60));
             journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RuntimeStopped);
 
-            // Move current active installation into swap-current.
-            MoveOrCopyVerifiedDirectory(fullRootPath, swapPath);
+            // Move current active installation into swap-current (write-ahead intent first!).
+            journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.MovingActiveToBackup);
+            MoveOrCopyVerifiedDirectory(fullRootPath, swapPath, () => FaultInjectionHook?.Invoke("AfterCrossVolumeCopyActive_BeforeDeleteActive"));
             currentMoved = true;
-            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.ActiveMovedToBackup);
+            FaultInjectionHook?.Invoke("AfterMoveActiveToBackup_BeforeJournal");
+            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.ActiveMovedToBackup, originalBackupLocation: swapPath);
 
             // Move prepared rollback staging into the permanent active rootPath!
+            journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.InstallingStaging);
             MoveOrCopyVerifiedDirectory(stagingCopy, fullRootPath);
             previousMoved = true;
+            DisableInternalCheckUpdates(fullRootPath);
+            FaultInjectionHook?.Invoke("AfterInstallStaging_BeforeJournal");
             journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.NewInstalled);
 
-            // Replace old previous backup with swap-current (so reverse rollback works and only 1 backup exists).
+            var restoredInstallation = discoveryService.TryLoad(fullRootPath)
+                ?? throw new InvalidDataException("Восстановленная сборка Zapret не прошла проверку после замены.");
+
+            // Restore runtime BEFORE rotating swap-current into previous so the original build stays safely in swapPath if runtime fails!
+            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RestoringRuntime, pendingStep: FlowsealTransactionStep.RestoringRuntime);
+            if (priorState is not null)
+            {
+                await stateService.RestoreZapretRuntimeAsync(restoredInstallation, priorState, effectiveReplacement, cancellationToken);
+            }
+            FaultInjectionHook?.Invoke("AfterRuntimeRestore_BeforeJournal");
+            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RuntimeRestored);
+
+            // Now safely rotate old previous backup aside and promote swap-current -> previous backup slot.
+            journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.RotatingSwapToPrevious);
             if (!string.Equals(previousPath, targetPreviousBackupPath, StringComparison.OrdinalIgnoreCase))
             {
                 await DeleteDirectoryAsync(previousPath, cancellationToken);
             }
             else if (Directory.Exists(targetPreviousBackupPath))
             {
-                await DeleteDirectoryAsync(targetPreviousBackupPath, cancellationToken);
+                MoveOrCopyVerifiedDirectory(targetPreviousBackupPath, retainedRollbackPreviousPath);
             }
 
             MoveOrCopyVerifiedDirectory(swapPath, targetPreviousBackupPath);
             DisableInternalCheckUpdates(targetPreviousBackupPath);
-            DisableInternalCheckUpdates(fullRootPath);
+            journal = journal with { OriginalBackupLocation = targetPreviousBackupPath, UpdatedAtUtc = DateTimeOffset.UtcNow };
+            PersistTransactionJournal(txPath, journal);
+            FaultInjectionHook?.Invoke("AfterSwapMovedToPrevious_BeforeCleanup");
 
-            var restoredInstallation = discoveryService.TryLoad(fullRootPath)
-                ?? throw new InvalidDataException("Восстановленная сборка Zapret не прошла проверку после замены.");
-
-            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RestoringRuntime);
-            if (priorState is not null)
-            {
-                await stateService.RestoreZapretRuntimeAsync(restoredInstallation, priorState, effectiveReplacement, cancellationToken);
-            }
-            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RuntimeRestored);
-
+            SafeDeleteDirectory(retainedRollbackPreviousPath);
+            ClearBuildMarker(fullRootPath);
+            ClearCopyCompleteMarker(fullRootPath);
+            ClearBuildMarker(targetPreviousBackupPath);
+            ClearCopyCompleteMarker(targetPreviousBackupPath);
+            FaultInjectionHook?.Invoke("DuringFinalCleanup_BeforeTxDelete");
             TryDeleteFile(txPath);
             new StorageCleanupService().CleanupFlowsealStagingArtifacts(fullRootPath, storagePath);
 
@@ -895,9 +1102,20 @@ public sealed class UpdateService
                 Warnings = warnings
             };
         }
+        catch (SimulatedCrashException)
+        {
+            throw;
+        }
         catch
         {
-            if (previousMoved && Directory.Exists(fullRootPath) && Directory.Exists(swapPath))
+            var rollbackSourcePath = Directory.Exists(swapPath)
+                ? swapPath
+                : (Directory.Exists(targetPreviousBackupPath) &&
+                   string.Equals(TryReadBuildMarker(targetPreviousBackupPath)?.Role, "source", StringComparison.OrdinalIgnoreCase)
+                    ? targetPreviousBackupPath
+                    : null);
+
+            if (previousMoved && Directory.Exists(fullRootPath) && rollbackSourcePath is not null)
             {
                 try
                 {
@@ -908,11 +1126,22 @@ public sealed class UpdateService
                 }
             }
 
-            if (currentMoved && Directory.Exists(swapPath) && !Directory.Exists(fullRootPath))
+            if (currentMoved && rollbackSourcePath is not null && !Directory.Exists(fullRootPath))
             {
                 try
                 {
-                    MoveOrCopyVerifiedDirectory(swapPath, fullRootPath);
+                    MoveOrCopyVerifiedDirectory(rollbackSourcePath, fullRootPath);
+                }
+                catch
+                {
+                }
+            }
+
+            if (Directory.Exists(retainedRollbackPreviousPath) && !Directory.Exists(targetPreviousBackupPath))
+            {
+                try
+                {
+                    MoveOrCopyVerifiedDirectory(retainedRollbackPreviousPath, targetPreviousBackupPath);
                 }
                 catch
                 {
@@ -935,6 +1164,9 @@ public sealed class UpdateService
             }
 
             SafeDeleteDirectory(stagingCopy);
+            ClearBuildMarker(fullRootPath);
+            ClearCopyCompleteMarker(fullRootPath);
+            ClearBuildMarker(targetPreviousBackupPath);
             if (Directory.Exists(fullRootPath) && !Directory.Exists(swapPath))
             {
                 TryDeleteFile(txPath);
@@ -1288,6 +1520,14 @@ public sealed class UpdateService
                 previousBackupPath: previousVersionPath,
                 retainedPreviousPath: retainedPreviousPath,
                 hadPriorPreviousBackup: hasExistingPrevious);
+
+            WriteBuildMarker(fullRootPath, journal.TransactionId, "source", currentInstallation.Version);
+            WriteBuildMarker(stagingPath, journal.TransactionId, "target", stagedInstallation.Version);
+            if (hasExistingPrevious && !string.IsNullOrWhiteSpace(existingPrevious))
+            {
+                var prevVer = discovery.TryLoad(existingPrevious)?.Version ?? "unknown";
+                WriteBuildMarker(existingPrevious, journal.TransactionId, "prior-previous", prevVer);
+            }
             PersistTransactionJournal(txPath, journal);
 
             // Stop ONLY what needs to be stopped right before swap.
@@ -1309,12 +1549,15 @@ public sealed class UpdateService
             // Retain any existing previous backup until the new active installation is confirmed.
             if (hasExistingPrevious && !string.IsNullOrWhiteSpace(retainedPreviousPath))
             {
+                journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.RotatingPrevious);
                 MoveOrCopyVerifiedDirectory(existingPrevious!, retainedPreviousPath);
+                FaultInjectionHook?.Invoke("AfterRotatePrevious_BeforeJournal");
                 journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.PreviousRotated);
             }
 
-            // Move current active installation into previous backup slot.
-            if (ArePathsOnSameVolume(fullRootPath, previousVersionPath))
+            // Move current active installation into previous backup slot (write-ahead intent first!).
+            journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.MovingActiveToBackup);
+            if (!ForceCrossVolumeCopyForTesting && ArePathsOnSameVolume(fullRootPath, previousVersionPath))
             {
                 try
                 {
@@ -1342,6 +1585,7 @@ public sealed class UpdateService
                 CopyDirectoryVerified(fullRootPath, previousVersionPath);
                 previousVersionMoved = true;
                 DisableInternalCheckUpdates(previousVersionPath);
+                FaultInjectionHook?.Invoke("AfterCrossVolumeCopyActive_BeforeDeleteActive");
                 var pendingDeletePath = await DeleteDirectoryAsync(fullRootPath, cancellationToken);
                 if (!string.IsNullOrWhiteSpace(pendingDeletePath))
                 {
@@ -1350,24 +1594,34 @@ public sealed class UpdateService
                     throw CreateBusyPreviousVersionException(busyProcessSummary, new IOException("Старая папка занята."));
                 }
             }
-            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.ActiveMovedToBackup);
+            FaultInjectionHook?.Invoke("AfterMoveActiveToBackup_BeforeJournal");
+            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.ActiveMovedToBackup, originalBackupLocation: previousVersionPath);
 
             // Move prepared staging into the PERMANENT active rootPath!
+            journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.InstallingStaging);
             MoveOrCopyVerifiedDirectory(stagingPath, fullRootPath);
             stagingInstalled = true;
             DisableInternalCheckUpdates(fullRootPath);
+            FaultInjectionHook?.Invoke("AfterInstallStaging_BeforeJournal");
             journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.NewInstalled);
 
             var activeInstallation = discovery.TryLoad(fullRootPath)
                 ?? throw new InvalidDataException("Установленная сборка Zapret не прошла финальную проверку.");
 
             // Restore exact prior runtime state (running service, stopped service, manual profile, or stopped).
-            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RestoringRuntime);
+            journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RestoringRuntime, pendingStep: FlowsealTransactionStep.RestoringRuntime);
             await stateService.RestoreZapretRuntimeAsync(activeInstallation, effectiveState, effectiveReplacement, cancellationToken);
+            FaultInjectionHook?.Invoke("AfterRuntimeRestore_BeforeJournal");
             journal = AdvanceTransactionPhase(txPath, journal, FlowsealTransactionPhase.RuntimeRestored);
 
-            // Committed: clean up retained older backup and transaction journal.
+            // Committed: clean up retained older backup, markers, and transaction journal.
+            journal = SetPendingStep(txPath, journal, FlowsealTransactionStep.CleaningUp);
             SafeDeleteDirectory(retainedPreviousPath);
+            ClearBuildMarker(fullRootPath);
+            ClearCopyCompleteMarker(fullRootPath);
+            ClearBuildMarker(previousVersionPath);
+            ClearCopyCompleteMarker(previousVersionPath);
+            FaultInjectionHook?.Invoke("DuringFinalCleanup_BeforeTxDelete");
             TryDeleteFile(txPath);
             TryDeleteLegacyManagerStorageIfEmpty(fullRootPath);
             new StorageCleanupService().CleanupFlowsealStagingArtifacts(fullRootPath, storagePath);
@@ -1383,6 +1637,10 @@ public sealed class UpdateService
                 ServiceWasRunning = effectiveState.Service.IsRegistered && effectiveState.Service.BelongsToInstallation && effectiveState.Service.IsRunning,
                 Warnings = warnings
             };
+        }
+        catch (SimulatedCrashException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1457,6 +1715,9 @@ public sealed class UpdateService
             }
 
             SafeDeleteDirectory(stagingPath);
+            ClearBuildMarker(fullRootPath);
+            ClearCopyCompleteMarker(fullRootPath);
+            ClearBuildMarker(previousVersionPath);
             if (Directory.Exists(fullRootPath))
             {
                 TryDeleteFile(txPath);
@@ -1590,7 +1851,7 @@ public sealed class UpdateService
             throw new FileNotFoundException("Архив Zapret не найден.", zipPath);
         }
 
-        PortableExecutableValidator.VerifySha256DigestAsync(zipPath, digest).GetAwaiter().GetResult();
+        Task.Run(() => PortableExecutableValidator.VerifySha256DigestAsync(zipPath, digest)).GetAwaiter().GetResult();
 
         var tempRoot = Path.Combine(AppDataPaths.GetTempWorkDirectory(), Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
@@ -1877,7 +2138,7 @@ public sealed class UpdateService
         return fallback;
     }
 
-    private static void MoveOrCopyVerifiedDirectory(string sourcePath, string destinationPath)
+    private void MoveOrCopyVerifiedDirectory(string sourcePath, string destinationPath, Action? afterCopyBeforeDelete = null)
     {
         var destinationParent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(destinationPath)));
         if (!string.IsNullOrWhiteSpace(destinationParent))
@@ -1885,13 +2146,14 @@ public sealed class UpdateService
             Directory.CreateDirectory(destinationParent);
         }
 
-        if (ArePathsOnSameVolume(sourcePath, destinationPath))
+        if (!ForceCrossVolumeCopyForTesting && ArePathsOnSameVolume(sourcePath, destinationPath))
         {
             Directory.Move(sourcePath, destinationPath);
             return;
         }
 
         CopyDirectoryVerified(sourcePath, destinationPath);
+        afterCopyBeforeDelete?.Invoke();
         DeleteDirectoryTree(sourcePath);
     }
 
@@ -2125,14 +2387,68 @@ public sealed class UpdateService
     private static void PersistTransactionJournal(string txPath, FlowsealTransactionJournal journal)
         => AtomicFile.Write(txPath, JsonSerializer.SerializeToUtf8Bytes(journal, JsonOptions));
 
+    private static FlowsealTransactionJournal SetPendingStep(
+        string txPath,
+        FlowsealTransactionJournal journal,
+        string pendingStep)
+    {
+        var updated = journal with { PendingStep = pendingStep, UpdatedAtUtc = DateTimeOffset.UtcNow };
+        PersistTransactionJournal(txPath, updated);
+        return updated;
+    }
+
     private static FlowsealTransactionJournal AdvanceTransactionPhase(
         string txPath,
         FlowsealTransactionJournal journal,
-        string nextPhase)
+        string nextPhase,
+        string? pendingStep = null,
+        string? originalBackupLocation = null)
     {
-        var updated = journal with { Phase = nextPhase, UpdatedAtUtc = DateTimeOffset.UtcNow };
+        var updated = journal with
+        {
+            Phase = nextPhase,
+            PendingStep = pendingStep,
+            OriginalBackupLocation = originalBackupLocation ?? journal.OriginalBackupLocation,
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
         PersistTransactionJournal(txPath, updated);
         return updated;
+    }
+
+    internal static void WriteBuildMarker(string rootPath, string transactionId, string role, string version)
+    {
+        var markerPath = Path.Combine(rootPath, BuildMarkerRelativePath);
+        AtomicFile.Write(markerPath, JsonSerializer.SerializeToUtf8Bytes(new FlowsealBuildMarker(transactionId, role, version), JsonOptions));
+    }
+
+    internal static FlowsealBuildMarker? TryReadBuildMarker(string rootPath)
+    {
+        try
+        {
+            var markerPath = Path.Combine(rootPath, BuildMarkerRelativePath);
+            if (!File.Exists(markerPath) || StorageCleanupService.IsReparsePoint(markerPath))
+            {
+                return null;
+            }
+
+            return JsonSerializer.Deserialize<FlowsealBuildMarker>(File.ReadAllBytes(markerPath), JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void ClearBuildMarker(string? rootPath)
+    {
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath)) return;
+        TryDeleteFile(Path.Combine(rootPath, BuildMarkerRelativePath));
+    }
+
+    private static void ClearCopyCompleteMarker(string? rootPath)
+    {
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath)) return;
+        TryDeleteFile(Path.Combine(rootPath, CopyCompleteMarkerName));
     }
 
     private static bool IsProcessAlive(int pid, long startTicks)

@@ -30,6 +30,35 @@ internal readonly record struct WindowsServiceQueryResult(
     string? DisplayName = null,
     string? ErrorMessage = null);
 
+internal enum EnumerationOutcome
+{
+    Success,
+    Partial,
+    AccessDenied,
+    Failed
+}
+
+internal readonly record struct ServiceEntry(string ServiceName, string DisplayName);
+
+internal sealed record ServiceEnumerationResult(
+    EnumerationOutcome Outcome,
+    IReadOnlyList<ServiceEntry> Services,
+    int UnreadableCount = 0,
+    string? ErrorMessage = null);
+
+internal sealed record NetworkAdapterEnumerationResult(
+    EnumerationOutcome Outcome,
+    string[] ActiveVpnMatches,
+    string[] AllVpnAdapterMatches,
+    string? ErrorMessage = null);
+
+internal enum TcpTimestampsState
+{
+    Enabled,
+    Disabled,
+    Indeterminate
+}
+
 public sealed class DiagnosticsService
 {
     private static readonly string[] ConflictingBypassServices = ["GoodbyeDPI", "discordfix_zapret", "winws1", "winws2"];
@@ -107,13 +136,16 @@ public sealed class DiagnosticsService
             return await Task.Run(step, cancellationToken);
         }
 
+        // Enumerate installed Windows services once per diagnostics run so conflict checks stay fast and consistent.
+        var serviceEnumeration = await Task.Run(EnumerateServices, cancellationToken);
+
         await RunCheckAsync("Проверяем Base Filtering Engine...", CheckBaseFilteringEngine);
         await RunCheckAsync("Проверяем системный прокси...", CheckProxy);
         await RunCheckAsync("Проверяем Adguard...", CheckAdguard);
-        await RunCheckAsync("Проверяем Killer...", CheckKillerServices);
-        await RunCheckAsync("Проверяем Intel Connectivity...", CheckIntelConnectivity);
-        await RunCheckAsync("Проверяем Check Point...", CheckCheckPoint);
-        await RunCheckAsync("Проверяем SmartByte...", CheckSmartByte);
+        await RunCheckAsync("Проверяем Killer...", () => EvaluateKillerServices(serviceEnumeration));
+        await RunCheckAsync("Проверяем Intel Connectivity...", () => EvaluateIntelConnectivity(serviceEnumeration));
+        await RunCheckAsync("Проверяем Check Point...", () => EvaluateCheckPoint(serviceEnumeration));
+        await RunCheckAsync("Проверяем SmartByte...", () => EvaluateSmartByte(serviceEnumeration));
 
         if (installation is not null)
         {
@@ -139,7 +171,7 @@ public sealed class DiagnosticsService
             });
         }
 
-        await RunCheckAsync("Проверяем VPN...", CheckVpnServices);
+        await RunCheckAsync("Проверяем VPN...", () => CheckVpnServices(serviceEnumeration));
         await RunCheckAsync("Проверяем Secure DNS...", CheckSecureDns);
         await RunCheckAsync("Проверяем hosts...", CheckHostsFile);
 
@@ -330,24 +362,57 @@ public sealed class DiagnosticsService
 
     private static async Task<(DiagnosticsCheckItem Item, bool NeedsFix)> CheckTcpTimestampsAsync(CancellationToken cancellationToken)
     {
-        var output = await RunCommandCaptureAsync("netsh", "interface tcp show global", cancellationToken);
-        var enabled = IsTcpTimestampsEnabled(output);
-
-        return (new DiagnosticsCheckItem
+        try
         {
-            Title = "TCP timestamps",
-            Severity = enabled ? DiagnosticsSeverity.Success : DiagnosticsSeverity.Warning,
-            Message = enabled
-                ? "TCP timestamps включены."
-                : "TCP timestamps выключены. Flowseal рекомендует включить их."
-        }, !enabled);
+            var (exitCode, output) = await RunCommandCaptureWithExitCodeAsync("netsh", "interface tcp show global", cancellationToken);
+            return EvaluateTcpTimestamps(output, exitCode);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "TCP timestamps",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Не удалось проверить состояние TCP timestamps.",
+                Details = ex.Message
+            }, false);
+        }
     }
 
-    private static bool IsTcpTimestampsEnabled(string output)
+    internal static (DiagnosticsCheckItem Item, bool NeedsFix) EvaluateTcpTimestamps(string output, int exitCode)
+    {
+        var state = exitCode != 0 ? TcpTimestampsState.Indeterminate : ParseTcpTimestampsState(output);
+        return state switch
+        {
+            TcpTimestampsState.Enabled => (new DiagnosticsCheckItem
+            {
+                Title = "TCP timestamps",
+                Severity = DiagnosticsSeverity.Success,
+                Message = "TCP timestamps включены."
+            }, false),
+            TcpTimestampsState.Disabled => (new DiagnosticsCheckItem
+            {
+                Title = "TCP timestamps",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "TCP timestamps выключены. Flowseal рекомендует включить их."
+            }, true),
+            _ => (new DiagnosticsCheckItem
+            {
+                Title = "TCP timestamps",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Не удалось достоверно определить состояние TCP timestamps.",
+                Details = string.IsNullOrWhiteSpace(output)
+                    ? $"netsh вернул код выхода {exitCode} без данных."
+                    : $"Код выхода netsh: {exitCode}."
+            }, false)
+        };
+    }
+
+    internal static TcpTimestampsState ParseTcpTimestampsState(string output)
     {
         if (string.IsNullOrWhiteSpace(output))
         {
-            return false;
+            return TcpTimestampsState.Indeterminate;
         }
 
         foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
@@ -360,16 +425,16 @@ public sealed class DiagnosticsService
 
             if (ContainsAny(line, "enabled", "включ", "разреш"))
             {
-                return true;
+                return TcpTimestampsState.Enabled;
             }
 
             if (ContainsAny(line, "disabled", "выключ", "отключ", "запрещ"))
             {
-                return false;
+                return TcpTimestampsState.Disabled;
             }
         }
 
-        return false;
+        return TcpTimestampsState.Indeterminate;
     }
 
     private static bool ContainsAny(string value, params string[] markers)
@@ -379,38 +444,99 @@ public sealed class DiagnosticsService
 
     private static DiagnosticsCheckItem CheckAdguard()
     {
-        var found = Process.GetProcessesByName("AdguardSvc").Any();
-        return new DiagnosticsCheckItem
+        try
         {
-            Title = "Adguard",
-            Severity = found ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Success,
-            Message = found
-                ? "Обнаружен AdguardSvc.exe. Он может конфликтовать с Discord и zapret."
-                : "Adguard не обнаружен."
-        };
+            var processes = Process.GetProcessesByName("AdguardSvc");
+            var found = processes.Length > 0;
+            foreach (var p in processes) p.Dispose();
+            return new DiagnosticsCheckItem
+            {
+                Title = "Adguard",
+                Severity = found ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Success,
+                Message = found
+                    ? "Обнаружен AdguardSvc.exe. Он может конфликтовать с Discord и zapret."
+                    : "Adguard не обнаружен."
+            };
+        }
+        catch (Exception ex)
+        {
+            var svc = QueryService("AdguardSvc");
+            if (svc.State is WindowsServiceQueryState.Running or WindowsServiceQueryState.StartPending)
+            {
+                return new DiagnosticsCheckItem
+                {
+                    Title = "Adguard",
+                    Severity = DiagnosticsSeverity.Error,
+                    Message = "Обнаружена активная служба AdguardSvc. Она может конфликтовать с Discord и zapret."
+                };
+            }
+
+            return new DiagnosticsCheckItem
+            {
+                Title = "Adguard",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Не удалось проверить наличие AdguardSvc.",
+                Details = ex.Message
+            };
+        }
     }
 
-    private static DiagnosticsCheckItem CheckKillerServices()
+    private static DiagnosticsCheckItem BuildIncompleteServiceCheck(string title, ServiceEnumerationResult result, string noneMessage) =>
+        result.Outcome switch
+        {
+            EnumerationOutcome.AccessDenied => new DiagnosticsCheckItem
+            {
+                Title = title,
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Недостаточно прав для перечисления служб Windows — проверка не выполнена.",
+                Details = result.ErrorMessage
+            },
+            EnumerationOutcome.Failed => new DiagnosticsCheckItem
+            {
+                Title = title,
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Не удалось получить список служб Windows — состояние неизвестно.",
+                Details = result.ErrorMessage
+            },
+            EnumerationOutcome.Partial => new DiagnosticsCheckItem
+            {
+                Title = title,
+                Severity = DiagnosticsSeverity.Warning,
+                Message = $"Проверка выполнена частично: не удалось прочитать часть служб ({result.UnreadableCount}).",
+                Details = $"{noneMessage} Среди недоступных служб возможны непроверенные записи."
+            },
+            _ => new DiagnosticsCheckItem
+            {
+                Title = title,
+                Severity = DiagnosticsSeverity.Success,
+                Message = noneMessage
+            }
+        };
+
+    internal static DiagnosticsCheckItem EvaluateKillerServices(ServiceEnumerationResult services)
     {
-        var found = GetServices()
+        var found = services.Services
             .Where(service => ContainsIgnoreCase(service.ServiceName, "Killer") || ContainsIgnoreCase(service.DisplayName, "Killer"))
             .Select(service => service.DisplayName)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-        return new DiagnosticsCheckItem
+        if (found.Length > 0)
         {
-            Title = "Killer",
-            Severity = found.Length > 0 ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Success,
-            Message = found.Length > 0
-                ? $"Найдены службы Killer: {string.Join(", ", found)}."
-                : "Конфликтующих служб Killer не найдено."
-        };
+            return new DiagnosticsCheckItem
+            {
+                Title = "Killer",
+                Severity = DiagnosticsSeverity.Error,
+                Message = $"Найдены службы Killer: {string.Join(", ", found)}."
+            };
+        }
+
+        return BuildIncompleteServiceCheck("Killer", services, "Конфликтующих служб Killer не найдено.");
     }
 
-    private static DiagnosticsCheckItem CheckIntelConnectivity()
+    internal static DiagnosticsCheckItem EvaluateIntelConnectivity(ServiceEnumerationResult services)
     {
-        var found = GetServices()
+        var found = services.Services
             .Where(service =>
                 ContainsIgnoreCase(service.ServiceName, "Intel") &&
                 ContainsIgnoreCase(service.DisplayName, "Connectivity") &&
@@ -418,138 +544,203 @@ public sealed class DiagnosticsService
             .Select(service => service.DisplayName)
             .FirstOrDefault();
 
-        return new DiagnosticsCheckItem
+        if (found is not null)
         {
-            Title = "Intel Connectivity",
-            Severity = found is null ? DiagnosticsSeverity.Success : DiagnosticsSeverity.Error,
-            Message = found is null
-                ? "Конфликтующих служб Intel Connectivity не найдено."
-                : $"Найдена служба {found}. Она может конфликтовать с zapret."
-        };
+            return new DiagnosticsCheckItem
+            {
+                Title = "Intel Connectivity",
+                Severity = DiagnosticsSeverity.Error,
+                Message = $"Найдена служба {found}. Она может конфликтовать с zapret."
+            };
+        }
+
+        return BuildIncompleteServiceCheck("Intel Connectivity", services, "Конфликтующих служб Intel Connectivity не найдено.");
     }
 
-    private static DiagnosticsCheckItem CheckCheckPoint()
+    internal static DiagnosticsCheckItem EvaluateCheckPoint(ServiceEnumerationResult services)
     {
-        var found = GetServices()
+        var found = services.Services
             .Where(service => ContainsIgnoreCase(service.ServiceName, "TracSrvWrapper") || ContainsIgnoreCase(service.ServiceName, "EPWD"))
             .Select(service => service.ServiceName)
             .ToArray();
 
-        return new DiagnosticsCheckItem
+        if (found.Length > 0)
         {
-            Title = "Check Point",
-            Severity = found.Length > 0 ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Success,
-            Message = found.Length > 0
-                ? $"Найдены службы Check Point: {string.Join(", ", found)}."
-                : "Службы Check Point не найдены."
-        };
+            return new DiagnosticsCheckItem
+            {
+                Title = "Check Point",
+                Severity = DiagnosticsSeverity.Error,
+                Message = $"Найдены службы Check Point: {string.Join(", ", found)}."
+            };
+        }
+
+        return BuildIncompleteServiceCheck("Check Point", services, "Службы Check Point не найдены.");
     }
 
-    private static DiagnosticsCheckItem CheckSmartByte()
+    internal static DiagnosticsCheckItem EvaluateSmartByte(ServiceEnumerationResult services)
     {
-        var found = GetServices()
+        var found = services.Services
             .Where(service => ContainsIgnoreCase(service.ServiceName, "SmartByte") || ContainsIgnoreCase(service.DisplayName, "SmartByte"))
             .Select(service => service.DisplayName)
             .ToArray();
 
-        return new DiagnosticsCheckItem
+        if (found.Length > 0)
         {
-            Title = "SmartByte",
-            Severity = found.Length > 0 ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Success,
-            Message = found.Length > 0
-                ? $"Найдены службы SmartByte: {string.Join(", ", found)}."
-                : "SmartByte не обнаружен."
-        };
+            return new DiagnosticsCheckItem
+            {
+                Title = "SmartByte",
+                Severity = DiagnosticsSeverity.Error,
+                Message = $"Найдены службы SmartByte: {string.Join(", ", found)}."
+            };
+        }
+
+        return BuildIncompleteServiceCheck("SmartByte", services, "SmartByte не обнаружен.");
     }
 
     private static DiagnosticsCheckItem CheckWinDivertDriverFile(ZapretInstallation installation)
     {
-        var hasSys = Directory.Exists(installation.BinPath) &&
-                     Directory.EnumerateFiles(installation.BinPath, "*.sys", SearchOption.TopDirectoryOnly).Any();
-
-        return new DiagnosticsCheckItem
+        try
         {
-            Title = "WinDivert драйвер",
-            Severity = hasSys ? DiagnosticsSeverity.Success : DiagnosticsSeverity.Error,
-            Message = hasSys
-                ? "Файл драйвера WinDivert найден."
-                : "Файл WinDivert64.sys не найден в папке bin."
-        };
+            var hasSys = Directory.Exists(installation.BinPath) &&
+                         Directory.EnumerateFiles(installation.BinPath, "*.sys", SearchOption.TopDirectoryOnly).Any();
+
+            return new DiagnosticsCheckItem
+            {
+                Title = "WinDivert драйвер",
+                Severity = hasSys ? DiagnosticsSeverity.Success : DiagnosticsSeverity.Error,
+                Message = hasSys
+                    ? "Файл драйвера WinDivert найден."
+                    : "Файл WinDivert64.sys не найден в папке bin."
+            };
+        }
+        catch (Exception ex)
+        {
+            return new DiagnosticsCheckItem
+            {
+                Title = "WinDivert драйвер",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Не удалось проверить файлы драйвера WinDivert в папке bin.",
+                Details = ex.Message
+            };
+        }
     }
 
-    private static DiagnosticsCheckItem CheckVpnServices()
+    private static DiagnosticsCheckItem CheckVpnServices(ServiceEnumerationResult services)
     {
-        var activeAdapters = GetActiveVpnAdapterMatches();
-        var componentMatches = GetVpnComponentMatches();
+        var adapters = EnumerateVpnAdapters();
+        return EvaluateVpn(adapters, services);
+    }
+
+    internal static DiagnosticsCheckItem EvaluateVpn(
+        NetworkAdapterEnumerationResult adapters,
+        ServiceEnumerationResult services)
+    {
+        var serviceMatches = services.Services
+            .Where(service => MatchesVpnSignature(service.ServiceName) || MatchesVpnSignature(service.DisplayName))
+            .Select(service => $"служба {service.DisplayName}")
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+
+        var componentMatches = serviceMatches
+            .Concat(adapters.AllVpnAdapterMatches)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (adapters.ActiveVpnMatches.Length > 0)
+        {
+            return new DiagnosticsCheckItem
+            {
+                Title = "VPN",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Обнаружен активный VPN.",
+                Details = $"Обнаружен активный VPN: {string.Join(", ", adapters.ActiveVpnMatches)}. На время проверки и работы zapret лучше отключить VPN."
+            };
+        }
+
+        var issues = new List<string>();
+        if (adapters.Outcome == EnumerationOutcome.Failed)
+        {
+            issues.Add($"не удалось перечислить сетевые адаптеры ({adapters.ErrorMessage ?? "ошибка API"})");
+        }
+        else if (adapters.Outcome == EnumerationOutcome.Partial)
+        {
+            issues.Add("часть сетевых адаптеров не удалось проверить полностью");
+        }
+
+        if (services.Outcome == EnumerationOutcome.AccessDenied)
+        {
+            issues.Add("нет доступа к списку служб Windows");
+        }
+        else if (services.Outcome == EnumerationOutcome.Failed)
+        {
+            issues.Add($"не удалось перечислить службы Windows ({services.ErrorMessage ?? "ошибка SCM"})");
+        }
+        else if (services.Outcome == EnumerationOutcome.Partial)
+        {
+            issues.Add($"не удалось прочитать часть служб Windows ({services.UnreadableCount})");
+        }
+
+        if (issues.Count > 0)
+        {
+            var extra = componentMatches.Length > 0
+                ? $" Обнаруженные компоненты: {string.Join(", ", componentMatches)}."
+                : string.Empty;
+            return new DiagnosticsCheckItem
+            {
+                Title = "VPN",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = "Проверка VPN выполнена не полностью — состояние не подтверждено.",
+                Details = $"Причина: {string.Join("; ", issues)}.{extra}"
+            };
+        }
 
         return new DiagnosticsCheckItem
         {
             Title = "VPN",
-            Severity = activeAdapters.Length > 0 ? DiagnosticsSeverity.Warning : DiagnosticsSeverity.Success,
-            Message = activeAdapters.Length > 0
-                ? "Обнаружен активный VPN."
-                : "Активный VPN не обнаружен.",
-            Details = activeAdapters.Length > 0
-                ? $"Обнаружен активный VPN: {string.Join(", ", activeAdapters)}. На время проверки и работы zapret лучше отключить VPN."
-                : componentMatches.Length > 0
-                    ? $"Активный VPN не обнаружен. В системе есть установленные VPN-компоненты: {string.Join(", ", componentMatches)}."
-                    : null
+            Severity = DiagnosticsSeverity.Success,
+            Message = "Активный VPN не обнаружен.",
+            Details = componentMatches.Length > 0
+                ? $"Активный VPN не обнаружен. В системе есть установленные VPN-компоненты: {string.Join(", ", componentMatches)}."
+                : null
         };
     }
 
-    private static string[] GetActiveVpnAdapterMatches()
+    private static NetworkAdapterEnumerationResult EnumerateVpnAdapters()
     {
         try
         {
-            return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(adapter =>
-                    adapter.OperationalStatus == OperationalStatus.Up &&
-                    IsVpnLikeAdapter(adapter) &&
-                    HasActiveVpnAddressing(adapter))
-                .Select(adapter => $"адаптер {adapter.Name}")
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            var all = NetworkInterface.GetAllNetworkInterfaces();
+            var activeMatches = new List<string>();
+            var allMatches = new List<string>();
+            var partial = false;
+
+            foreach (var adapter in all)
+            {
+                if (!IsVpnLikeAdapter(adapter)) continue;
+                var label = $"адаптер {adapter.Name}";
+                allMatches.Add(label);
+
+                if (adapter.OperationalStatus == OperationalStatus.Up)
+                {
+                    var addressing = TryCheckActiveVpnAddressing(adapter, out var failed);
+                    if (failed) partial = true;
+                    if (addressing) activeMatches.Add(label);
+                }
+            }
+
+            return new NetworkAdapterEnumerationResult(
+                partial ? EnumerationOutcome.Partial : EnumerationOutcome.Success,
+                activeMatches.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                allMatches.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
         }
-        catch
+        catch (Exception ex)
         {
-            return [];
+            return new NetworkAdapterEnumerationResult(EnumerationOutcome.Failed, [], [], ex.Message);
         }
     }
 
-    private static string[] GetVpnComponentMatches()
+    private static bool TryCheckActiveVpnAddressing(NetworkInterface adapter, out bool failed)
     {
-        try
-        {
-            var serviceMatches = GetServices()
-                .Where(service => MatchesVpnSignature(service.ServiceName) || MatchesVpnSignature(service.DisplayName))
-                .Select(service => $"служба {service.DisplayName}")
-                .Distinct(StringComparer.OrdinalIgnoreCase);
-
-            var adapterMatches = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(IsVpnLikeAdapter)
-                .Select(adapter => $"адаптер {adapter.Name}")
-                .Distinct(StringComparer.OrdinalIgnoreCase);
-
-            return serviceMatches
-                .Concat(adapterMatches)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
-        catch
-        {
-            return [];
-        }
-    }
-
-    private static bool IsVpnLikeAdapter(NetworkInterface adapter)
-    {
-        return adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
-               MatchesVpnSignature(adapter.Name) ||
-               MatchesVpnSignature(adapter.Description);
-    }
-
-    private static bool HasActiveVpnAddressing(NetworkInterface adapter)
-    {
+        failed = false;
         try
         {
             var properties = adapter.GetIPProperties();
@@ -595,8 +786,16 @@ public sealed class DiagnosticsService
         }
         catch
         {
+            failed = true;
             return false;
         }
+    }
+
+    private static bool IsVpnLikeAdapter(NetworkInterface adapter)
+    {
+        return adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+               MatchesVpnSignature(adapter.Name) ||
+               MatchesVpnSignature(adapter.Description);
     }
 
     private static bool MatchesVpnSignature(string? value)
@@ -757,19 +956,52 @@ public sealed class DiagnosticsService
 
     private static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) CheckStaleWinDivert(ZapretInstallation? installation)
     {
-        var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.FirstGenerationExecutable))
-            .Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.SecondGenerationExecutable)))
-            .ToArray();
-        var winwsRunning = processes.Length > 0;
-        foreach (var process in processes)
+        var winwsRunning = false;
+        string? processError = null;
+        try
         {
-            process.Dispose();
+            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.FirstGenerationExecutable))
+                .Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ZapretEngine.SecondGenerationExecutable)))
+                .ToArray();
+            winwsRunning = processes.Length > 0;
+            foreach (var process in processes)
+            {
+                process.Dispose();
+            }
         }
+        catch (Exception ex)
+        {
+            processError = ex.Message;
+        }
+
         var windivertQuery = QueryService("WinDivert");
+        var removable = processError is null && !winwsRunning && IsStoppedDriverOfInstallation(installation, "WinDivert");
+        return EvaluateStaleWinDivert(winwsRunning, processError, windivertQuery, removable);
+    }
+
+    internal static (DiagnosticsCheckItem Item, bool HasStaleWinDivert) EvaluateStaleWinDivert(
+        bool winwsRunning,
+        string? processError,
+        WindowsServiceQueryResult windivertQuery,
+        bool removable)
+    {
+        if (processError is not null ||
+            windivertQuery.State is WindowsServiceQueryState.AccessDenied or WindowsServiceQueryState.UnknownError)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "WinDivert",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = windivertQuery.State == WindowsServiceQueryState.AccessDenied
+                    ? "Недостаточно прав для проверки состояния драйвера WinDivert."
+                    : "Не удалось достоверно проверить состояние драйвера WinDivert.",
+                Details = processError ?? windivertQuery.ErrorMessage
+            }, false);
+        }
+
         var stale = !winwsRunning &&
                     windivertQuery.State is WindowsServiceQueryState.Running or WindowsServiceQueryState.StopPending;
 
-        var removable = !winwsRunning && IsStoppedDriverOfInstallation(installation, "WinDivert");
         return (new DiagnosticsCheckItem
         {
             Title = "WinDivert",
@@ -795,15 +1027,62 @@ public sealed class DiagnosticsService
 
     private static (DiagnosticsCheckItem Item, IReadOnlyList<string> Services) CheckConflictingServices()
     {
-        var found = ConflictingBypassServices.Where(ServiceExists).ToArray();
+        var queries = ConflictingBypassServices.Select(name => (name, QueryService(name))).ToArray();
+        return EvaluateConflictingServices(queries);
+    }
+
+    internal static (DiagnosticsCheckItem Item, IReadOnlyList<string> Services) EvaluateConflictingServices(
+        IReadOnlyList<(string ServiceName, WindowsServiceQueryResult Query)> queries)
+    {
+        var found = new List<string>();
+        var indeterminate = new List<string>();
+
+        foreach (var (name, query) in queries)
+        {
+            switch (query.State)
+            {
+                case WindowsServiceQueryState.NotFound:
+                    break;
+                case WindowsServiceQueryState.AccessDenied:
+                case WindowsServiceQueryState.UnknownError:
+                    indeterminate.Add(name);
+                    break;
+                default:
+                    found.Add(name);
+                    break;
+            }
+        }
+
+        if (found.Count > 0)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "Конфликтующие bypass-службы",
+                Severity = DiagnosticsSeverity.Error,
+                Message = $"Найдены конфликтующие службы: {string.Join(", ", found)}.",
+                Details = indeterminate.Count > 0
+                    ? $"Не удалось проверить службы: {string.Join(", ", indeterminate)}."
+                    : null
+            }, found);
+        }
+
+        if (indeterminate.Count > 0)
+        {
+            return (new DiagnosticsCheckItem
+            {
+                Title = "Конфликтующие bypass-службы",
+                Severity = DiagnosticsSeverity.Warning,
+                Message = $"Не удалось достоверно проверить службы: {string.Join(", ", indeterminate)}.",
+                Details = "Недостаточно прав или ошибка SCM; отсутствие конфликта не подтверждено."
+            }, []);
+        }
+
         return (new DiagnosticsCheckItem
         {
             Title = "Конфликтующие bypass-службы",
-            Severity = found.Length > 0 ? DiagnosticsSeverity.Error : DiagnosticsSeverity.Success,
-            Message = found.Length > 0
-                ? $"Найдены конфликтующие службы: {string.Join(", ", found)}."
-                : "Конфликтующих bypass-служб не найдено."
-        }, found);
+            Severity = DiagnosticsSeverity.Success,
+            Message = "Конфликтующих bypass-служб не найдено."
+        }, []);
     }
 
     private static bool HasEncryptedDnsFlag(RegistryKey? key)
@@ -966,7 +1245,7 @@ public sealed class DiagnosticsService
     private static bool ServiceExists(string serviceName)
     {
         var result = QueryService(serviceName);
-        return result.State is not (WindowsServiceQueryState.NotFound or WindowsServiceQueryState.UnknownError);
+        return result.State is not (WindowsServiceQueryState.NotFound or WindowsServiceQueryState.AccessDenied or WindowsServiceQueryState.UnknownError);
     }
 
     internal static WindowsServiceQueryResult QueryService(string serviceName)
@@ -1022,33 +1301,61 @@ public sealed class DiagnosticsService
         _ => new WindowsServiceQueryResult(WindowsServiceQueryState.UnknownError, ErrorMessage: $"Win32 {ex.NativeErrorCode}: {ex.Message}")
     };
 
-    private static (string ServiceName, string DisplayName)[] GetServices()
+    internal static ServiceEnumerationResult EnumerateServices()
     {
         try
         {
             var controllers = ServiceController.GetServices();
-            var services = new List<(string ServiceName, string DisplayName)>(controllers.Length);
+            var services = new List<ServiceEntry>(controllers.Length);
+            var unreadable = 0;
+
             foreach (var controller in controllers)
             {
                 using (controller)
                 {
+                    string name;
                     try
                     {
-                        var name = controller.ServiceName;
-                        var display = string.IsNullOrWhiteSpace(controller.DisplayName) ? name : controller.DisplayName;
-                        services.Add((name, display));
+                        name = controller.ServiceName;
+                    }
+                    catch
+                    {
+                        unreadable++;
+                        continue;
+                    }
+
+                    var display = name;
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(controller.DisplayName))
+                        {
+                            display = controller.DisplayName;
+                        }
                     }
                     catch
                     {
                     }
+
+                    services.Add(new ServiceEntry(name, display));
                 }
             }
 
-            return [.. services];
+            return new ServiceEnumerationResult(
+                unreadable > 0 ? EnumerationOutcome.Partial : EnumerationOutcome.Success,
+                services,
+                unreadable);
         }
-        catch
+        catch (Win32Exception win32) when (win32.NativeErrorCode == 5)
         {
-            return [];
+            return new ServiceEnumerationResult(EnumerationOutcome.AccessDenied, [], ErrorMessage: win32.Message);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new ServiceEnumerationResult(EnumerationOutcome.AccessDenied, [], ErrorMessage: ex.Message);
+        }
+        catch (Exception ex)
+        {
+            return new ServiceEnumerationResult(EnumerationOutcome.Failed, [], ErrorMessage: ex.Message);
         }
     }
 
@@ -1056,6 +1363,12 @@ public sealed class DiagnosticsService
         => value.IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0;
 
     private static async Task<string> RunCommandCaptureAsync(string fileName, string arguments, CancellationToken cancellationToken)
+    {
+        var (_, output) = await RunCommandCaptureWithExitCodeAsync(fileName, arguments, cancellationToken);
+        return output;
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunCommandCaptureWithExitCodeAsync(string fileName, string arguments, CancellationToken cancellationToken)
     {
         using var process = new Process
         {
@@ -1076,7 +1389,8 @@ public sealed class DiagnosticsService
         await process.WaitForExitAsync(cancellationToken);
         var output = (await outputTask).Trim();
         var error = (await errorTask).Trim();
-        return string.IsNullOrWhiteSpace(error) ? output : $"{output}{Environment.NewLine}{error}".Trim();
+        var combined = string.IsNullOrWhiteSpace(error) ? output : $"{output}{Environment.NewLine}{error}".Trim();
+        return (process.ExitCode, combined);
     }
 
     private static async Task<bool> RunNetshMutationAsync(string arguments, CancellationToken cancellationToken)

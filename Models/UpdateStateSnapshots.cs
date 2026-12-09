@@ -119,6 +119,21 @@ public static class FlowsealTransactionPhase
     public const string RuntimeRestored = "RuntimeRestored";
 }
 
+public static class FlowsealTransactionStep
+{
+    public const string RotatingPrevious = "RotatingPrevious";
+    public const string MovingActiveToBackup = "MovingActiveToBackup";
+    public const string InstallingStaging = "InstallingStaging";
+    public const string RotatingSwapToPrevious = "RotatingSwapToPrevious";
+    public const string RestoringRuntime = "RestoringRuntime";
+    public const string CleaningUp = "CleaningUp";
+}
+
+internal sealed record FlowsealBuildMarker(
+    string TransactionId,
+    string Role,
+    string Version);
+
 public sealed record FlowsealTransactionJournal(
     string TransactionId,
     string InstallationId,
@@ -138,7 +153,9 @@ public sealed record FlowsealTransactionJournal(
     int OwnerPid,
     long OwnerStartTicks,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    string? PendingStep = null,
+    string? OriginalBackupLocation = null);
 
 public sealed record FlowsealRecoveryResult(
     bool HadTransaction,

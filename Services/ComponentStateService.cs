@@ -206,13 +206,20 @@ internal sealed class ComponentStateService
 
             if (currentService.IsRegistered && currentService.UsesManagerServiceHost && sameRoot && sameProfile)
             {
-                await _serviceManager.ApplyRegistrationMetadataAsync(targetProfile, priorState.Service);
+                if (ServiceMetadataDiffers(currentService, priorState.Service, targetProfile))
+                {
+                    await _serviceManager.ApplyRegistrationMetadataAsync(targetProfile, priorState.Service);
+                }
+
                 if (priorState.Service.IsRunning)
                 {
-                    await _serviceManager.StartAsync();
-                    await _processService.WaitForStateAsync(installation, shouldBeRunning: true, cancellationToken);
+                    if (!currentService.IsRunning || _processService.GetRunningProcessCount(installation) == 0)
+                    {
+                        await _serviceManager.StartAsync();
+                        await _processService.WaitForStateAsync(installation, shouldBeRunning: true, cancellationToken);
+                    }
                 }
-                else
+                else if (!currentService.IsStopped)
                 {
                     await _serviceManager.StopAsync();
                 }
@@ -245,12 +252,31 @@ internal sealed class ComponentStateService
             var targetProfile = FindProfile(installation, manualProfileToken)
                 ?? throw new InvalidOperationException("Не удалось найти ранее запущенный профиль в целевой сборке Zapret.");
 
-            await _processService.StartAsync(installation, targetProfile, silentMode: true, cancellationToken);
-            await _processService.WaitForStateAsync(installation, shouldBeRunning: true, cancellationToken);
+            // Idempotent: if a process belonging to this installation is already running, do not spawn a duplicate.
+            if (_processService.GetRunningProcessCount(installation) == 0)
+            {
+                await _processService.StartAsync(installation, targetProfile, silentMode: true, cancellationToken);
+                await _processService.WaitForStateAsync(installation, shouldBeRunning: true, cancellationToken);
+            }
             return;
         }
 
         // Prior state was Stopped without owned service: never auto-start or auto-install service.
+    }
+
+    private static bool ServiceMetadataDiffers(
+        ServiceRegistrationSnapshot current,
+        ServiceRegistrationSnapshot prior,
+        ConfigProfile targetProfile)
+    {
+        if (prior.StartType is not null && current.StartType != prior.StartType) return true;
+        if (current.DelayedAutoStart != prior.DelayedAutoStart) return true;
+        if (prior.FailureActionsOnNonCrashFailures is not null &&
+            current.FailureActionsOnNonCrashFailures != prior.FailureActionsOnNonCrashFailures) return true;
+        if (prior.FailureActions is not null &&
+            (current.FailureActions is null || !current.FailureActions.AsSpan().SequenceEqual(prior.FailureActions))) return true;
+        if (!string.Equals(current.ProfileName, targetProfile.Name, StringComparison.Ordinal)) return true;
+        return false;
     }
 
     public TgWsProxyStateSnapshot CaptureTgWsProxyState(TgWsProxyService proxyService, string? executablePath)

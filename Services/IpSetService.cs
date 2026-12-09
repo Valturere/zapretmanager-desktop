@@ -14,17 +14,30 @@ public sealed class IpSetService
             return "any";
         }
 
-        var lines = File.ReadAllLines(listFile)
-            .Select(line => line.Trim())
-            .Where(line => !string.IsNullOrWhiteSpace(line))
-            .ToList();
+        // Stream at most 2 non-empty lines instead of loading a 33,000+ line IPSet into memory on every Snapshot!
+        string? first = null;
+        var count = 0;
+        foreach (var raw in File.ReadLines(listFile))
+        {
+            var trimmed = raw.Trim();
+            if (trimmed.Length == 0) continue;
+            count++;
+            if (count == 1)
+            {
+                first = trimmed;
+            }
+            else
+            {
+                return "loaded";
+            }
+        }
 
-        if (lines.Count == 0)
+        if (count == 0)
         {
             return "any";
         }
 
-        return lines.Count == 1 && string.Equals(lines[0], DisabledSentinel, StringComparison.OrdinalIgnoreCase)
+        return string.Equals(first, DisabledSentinel, StringComparison.OrdinalIgnoreCase)
             ? "none"
             : "loaded";
     }
