@@ -1,4 +1,50 @@
-# ZapretManager 2.0 — финальный checkpoint подготовки v2.0.0-rc.1
+# ZapretManager 2.0 — финальный checkpoint подготовки v2.0.0-rc.2
+
+Обновлено 9 декабря 2026 года в ветке `codex/zapretmanager-v2-ui`. Согласованный Preview сохранён в коммите `fe75981e058b864eb4a33adb5d70f8fa48787128`. Релиз-кандидат `RC.1` зафиксирован в `0949999b0b227db06c0e1e8a43e8322bfdd62938`.
+
+## Подготовка v2.0.0-rc.2 (устранение замечаний ревью и тестирования)
+
+### Принятые решения
+
+- **Прямой переход `v1.1.0 → v2.0.0` без промежуточного `v1.1.1`**: владелец проекта утвердил выпуск стабильного `v2.0.0` напрямую поверх `v1.1.0` без публичного `v1.1.1` (`RC.2` — внутренний кандидат для тестирования). На стороне `v2.0.0` максимально усилена защита миграции (`EnsureLegacySnapshotOnStartup`, усиленная эвристика `ShouldStartServiceOnLegacyInstall`, встроенный аварийный WPF fallback). Неустранимые ограничения неизменяемого updater `v1.1.0` (отсутствие проверки SHA-256, удаление `.old` через 2 с, отсутствие readiness ack, неполный rollback при ошибке после замены) не замалчиваются.
+- **Корневой `LICENSE`**: не добавлялся в одностороннем порядке; подготовлено конкретное предложение владельцу (GNU GPL v3.0 ввиду заимствования `Select.tsx` / `ScrollArea.tsx` из FrameFlow под GPL-3.0).
+
+### Реализованные исправления (разделы 3–23)
+
+| Направление | Что изменено |
+|---|---|
+| Аварийное восстановление Flowseal (разд. 4) | `Models/UpdateStateSnapshots.cs`, `Services/UpdateService.cs`, `Desktop/DesktopSession*.cs`: многофазный атомарный журнал (`FlowsealTransactionJournal`: `Prepared → StoppingRuntime → RuntimeStopped → PreviousRotated → ActiveMovedToBackup → NewInstalled → RestoringRuntime → RuntimeRestored`) в обновлении и откате; строгая проверка границ каталогов и reparse points (`ValidateJournalPaths`); детерминированное восстановление для всех 7 точек прерывания с сохранением фактического режима (служба Running/Stopped, ручной профиль); устранено молчаливое подавление ошибок в `DesktopSession.Initialize`, заблокированное восстановление выводится пользователю и блокирует конфликтующие операции Flowseal. |
+| Self-update: rollback до замены, прерывание updater и очистка `.old` (разд. 5–7) | `Services/ManagerUpdateService.cs`, `Services/StorageCleanupService.cs`: именованный mutex (`Local\ZapretManager.SelfUpdate.<hash>`); явная фиксация фаз в `tx-<id>.json` и `Test-ValidPeExecutable`; исправлен rollback до создания `.old` (`OriginalIntact` — повторно запускает остановленную службу и исходный EXE, не переустанавливает и не запускает ранее остановленную службу); маркер подтверждения `tx-<id>.committed.json`; автономный `recover-manager-update.ps1`/`.cmd` и инспекция `InspectInterruptedTransactions`; `StorageCleanupService` не удаляет `.old` вслепую и сохраняет артефакты всех незавершённых/аварийных транзакций, удаляя `.old` только при подтверждённом `tx-<id>.committed.json`. |
+| Совместимость `v1.1.0` и автоматический WPF fallback (разд. 3, 8, 9) | `Services/AppSettingsService.cs` (`EnsureLegacySnapshotOnStartup` → `settings.json.v1.1.0.bak` без потери строгого `LoadForMigration`), `Services/AdminTaskDispatcher.cs` (усилена `ShouldStartServiceOnLegacyInstall`: `FileShare.ReadWrite\|Delete`, 10-мин окно, отклонение завершённых логов и устаревших событий SCM, UTC-корреляция и логирование решения). `App.xaml.cs`, `Desktop/DesktopWindow.xaml*`: бесшовное переключение в классический WPF в том же процессе и с единственным значком в трее (`SwitchToClassicWindow`, кнопка «Открыть классический интерфейс», автоматический переход при скрытом старте без WebView2 Runtime), при этом транзакционный `--update-tx` честно возвращает `status=failed`. |
+| Поэтапная диагностика и `ServiceController` (разд. 10–11) | `Services/DiagnosticsService.cs`: весь текстовый парсинг `sc.exe` заменён на `System.ServiceProcess.ServiceController` (`QueryService`, `EvaluateBaseFilteringEngine` для `BFE` и `MpsSvc`, точная классификация `Running`/`Stopped`/`StartPending`/`StopPending`/`NotFound`/`AccessDenied`/`UnknownError`), добавлен расчёт `GetPlannedCheckCount` до запуска проверок. `Desktop/DesktopSession.cs`, `Desktop/DesktopWindow.xaml.cs`, `Preview/web/src/pages/Diagnostics.tsx`: потоковая передача `DirectProgress<DiagnosticsProgressUpdate>` (`Проверено X из Y`, `currentCheck`), естественный порядок во время выполнения, группировка после завершения без дублей, сохранение прогресса при закрытии в трей. |
+| Сравнение версий TG WS Proxy (разд. 12) | `Models/ReleaseVersion.cs`, `Services/TgWsProxyService.cs`, `Desktop/DesktopSession.cs`, `Preview/web/src/`: нормализация 3- и 4-компонентных версий (`1.11.4.0 < 1.12.0`, `1.12.0.0 == 1.12.0`, `2.0.0-rc.2 < 2.0.0-rc.10 < 2.0.0`); backend стал единым источником истины (`updateAvailable`, `comparisonStatus`, `checkError`) для «Обзора», «Компонентов», счётчика обновлений и трея. |
+| Сторонние проекты и офлайн-лицензии (разд. 13–14) | `THIRD-PARTY-NOTICES.md` встроен в single-file EXE (`ZapretManager.csproj`) наряду с `Preview/FrameFlow-LICENSE.txt`; обновлён `README.md`; расширено окно «О программе» (6 allowlisted ссылок на сторонние проекты, уведомление о независимом статусе, офлайн-просмотрщик «Лицензии и уведомления» в `ScrollArea`). |
+| Компоновка карточки «Обзор» и удаление XBOX DNS (разд. 22–23) | `Preview/web/src/pages/Overview.tsx`, `styles/pages.css`: версия `Zapret <ver>` перенесена в правый верхний угол левой секции перед разделителем без наложений на узкой ширине (`940×760`), заголовок и кнопки подняты к уровню иконки. `Services/DnsService.cs`, React `Network.tsx`, трей, WPF: профиль `XBOX DNS` полностью удалён из списков и констант; добавлена безопасная обратная совместимость для `PreferredDnsProfileKey = "xbox"` (без изменения DNS Windows и без удаления пользовательских адресов). |
+
+### Результаты проверок RC.2 (9 декабря 2026)
+
+- **Статический анализ и автотесты**: `Preview/web` `npm run check` (`tsc --noEmit`) и `npm run build` — 0 ошибок; `dotnet test Tests/ZapretManager.Tests.csproj -c Release` — **94 / 94 пройдено** (`71` прежних + `23` новых в `Tests/Rc2RemediationTests.cs`, включая реальное исполнение PowerShell-сценариев rollback и потоковой диагностики).
+- **Контролируемые тесты реального `v1.1.0 → RC.2` и pre-swap rollback (изолированный `_tmp_rc2_verify`, оригинальный `v1.1.0` EXE)**:
+  - Служба `Running` → `Running`, `ver=2.0.0-rc.2`, создан `settings.json.v1.1.0.bak`.
+  - Служба `Stopped` → `Stopped`, `winws=0` (не запустилась самопроизвольно).
+  - Ручной `winws.exe` без службы → PID сохранился, служба не создана.
+  - Заблокированный `ZapretManager.exe` (`FileShare.Read`) при работающей службе `zapret` → ошибка в фазе `ServiceStopped` до создания `.old`, rollback распознал `OriginalIntact`, восстановил `zapret` (`Running`) + `winws.exe` и перезапустил менеджер (~4 с).
+- **Проверка реального GUI на интерактивном рабочем столе `WinSta0\Default` (через `windows-mcp`, изолированный `ZAPRETMANAGER_APPDATA_ROOT`)**:
+  - Проверены все 7 страниц, тёмная и светлая темы, компактное окно (`940×760` физ. / `626×506` DIP, без наложений в новой карточке «Обзор»), `Select` DNS (5 профилей, без XBOX DNS), «О программе», офлайн-просмотрщик лицензий, отображение `Доступно: 2` (`Zapret 1.10.4 → 2.0.0`, `TG WS Proxy 1.11.4.0 → 1.12.0`), диагностика `Base Filtering Engine`: зелёный статус `Пройдено` (`BFE` и `MpsSvc` работают).
+  - **Замеры производительности на `WinSta0\Default`**:
+    - Холодный старт до `visible-react` `ready` ack: **1 101 мс**.
+    - Активный GUI (1 `ZapretManager.exe` + **6** `msedgewebview2.exe`): WS **660.2 MiB**, PrivWS **240.3 MiB**, PrivBytes **557.5 MiB**, простой CPU за 3 с — **0.00%** (`0.0 мс`).
+    - После закрытия в трей (`×`): `msedgewebview2.exe` **6 → 0** (остаётся 1 процесс), WS **371.7 MiB**, PrivWS **184.9 MiB**, PrivBytes **229.5 MiB**.
+    - Повторное открытие из трея (тот же PID): `msedgewebview2.exe` **0 → 6** (~1.1 с до полной отрисовки).
+- **Артефакт RC.2**: `Release/RC-2.0.0-rc.2/ZapretManager.exe` (`ProductVersion=2.0.0-rc.2`, `FileVersion=2.0.0.0`, `76 497 167` байт, `SHA-256 = AF6DD971087683764ABCCBA1E4131B8057843F8BC81EBB1677385EB37A172E82`).
+- **Сохранённые точки восстановления (без изменений)**:
+  - `Release/RC-2.0.0-rc.1/ZapretManager.exe` (`SHA-256 = 948B86AB16C04E39F3EA18E9077AFCA1442CF395ED6D218B889094F933447E71`).
+  - `Release/Integration-WebView2/ZapretManager.exe` (`SHA-256 = EF77C71B89C7095781B52ED92FFAF28EEA2B984A8710FF018C24F51324BCF018`).
+- **Очистка**: временный каталог `_tmp_rc2_verify`, тестовые службы `zapret` и `WinDivert` полностью удалены; рабочие каталоги пользователя не затронуты.
+
+---
+
+# История: checkpoint подготовки v2.0.0-rc.1
 
 Обновлено 8 декабря 2026 года в ветке `codex/zapretmanager-v2-ui`. Согласованный Preview сохранён в коммите `fe75981e058b864eb4a33adb5d70f8fa48787128`.
 
